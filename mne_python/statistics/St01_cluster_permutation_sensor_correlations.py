@@ -44,6 +44,8 @@ from scipy.stats import spearmanr
 from scipy import sparse
 from scipy.sparse import csr_matrix
 from scipy.sparse.csgraph import connected_components
+import matplotlib
+matplotlib.use('Agg')  # Non-interactive backend: never open figure windows.
 import matplotlib.pyplot as plt
 from matplotlib.backends.backend_pdf import PdfPages
 from datetime import datetime
@@ -396,11 +398,10 @@ def run_cluster_test_from_raw_corr(paths, substr, band, ch_type,
         lines.append("No suprathreshold clusters.")
     ax.text(0, 1, '\n'.join(lines), va='top', fontsize=9, family='monospace')
     fig.tight_layout(rect=(0, 0, 1, .94))
-    if report is not None:
-        report.savefig(fig)
-        plt.close(fig)
-    else:
-        plt.show()
+    try:
+        if report is not None:
+            report.savefig(fig)
+    finally:
         plt.close(fig)
     return results
 
@@ -418,8 +419,9 @@ def cluster_permutation():
     bands = ['Delta', 'Theta', 'Alpha', 'Beta']
     ch_types = ['grad', 'mag']
     with PdfPages(report_path) as report:
-        for substr, band, ch_type in product(substrs, bands, ch_types):
-            print(f'Running {substr}-{band}-{ch_type}', flush=True)
+        combinations = list(product(substrs, bands, ch_types))
+        for i, (substr, band, ch_type) in enumerate(combinations, 1):
+            print(f'[{i}/{len(combinations)}] Running {substr}-{band}-{ch_type}', flush=True)
             run_cluster_test_from_raw_corr(paths, substr, band, ch_type,
                                            report=report, run_date=run_date)
     print(f'Report saved: {report_path}')
