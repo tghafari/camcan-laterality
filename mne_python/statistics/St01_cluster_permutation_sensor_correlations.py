@@ -321,7 +321,7 @@ def run_cluster_test_from_raw_corr(paths, substr, band, ch_type, n_permutations=
 
     # Compute significancy threshold from t distribution 
     # Here we use a two-tailed test, hence we need to divide alpha by 2.
-    alpha = 0.05  # we basically are using one tailed for either positve or negative (=alpha = 0.05)
+    alpha = 0.025  # we basically are using one tailed for either positve or negative (=alpha = 0.05)
     n_subjects = len(li_df)  # in our last_FINAl list this is 532 (vol outliers and errored subjects in lateralised psd calculation are removed)
     df = n_subjects - 1  # degrees of freedom
     t_thresh = stats.distributions.t.ppf(1 - alpha / 2, df=df)
