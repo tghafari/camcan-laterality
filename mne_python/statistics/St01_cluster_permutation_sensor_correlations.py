@@ -281,98 +281,6 @@ def find_signed_clusters(t, adjacency, eligible, threshold):
     return clusters
 
 
-def tfce_scores(t, adjacency, eligible, H=2.0, E=0.5):
-    """Signed TFCE, integrating exactly between distinct statistic heights.
-
-    At height h, each connected component contributes extent**E * h**H
-    to each member. Positive and negative components are processed separately.
-    """
-    scores = np.zeros(len(t), dtype=float)
-    for sign in (1, -1):
-        heights = np.unique(sign * t[eligible & (sign * t > 0)])
-        lower = 0.0
-        for upper in heights:
-            indices = np.flatnonzero(eligible & (sign * t >= upper))
-            count, labels = connected_components(
-                adjacency[indices][:, indices], directed=False)
-            extent = np.bincount(labels, minlength=count)[labels]
-            weight = (upper**(H + 1) - lower**(H + 1)) / (H + 1)
-            scores[indices] += sign * extent**E * weight
-            lower = upper
-    return scores
-
-
-def run_tfce_report(paths, substr, band, ch_type, n_permutations, report,
-                    run_date, alpha, n, sensors, t_obs, compute_t, yr,
-                    adjacency, eligible):
-    """Two-sided max-TFCE permutation inference at sensor level."""
-    observed = tfce_scores(t_obs, adjacency, eligible)
-    rng = np.random.RandomState(42)
-    null = np.zeros(n_permutations)
-    for i in range(n_permutations):
-        scores = tfce_scores(compute_t(rng.permutation(yr)), adjacency, eligible)
-        null[i] = np.max(np.abs(scores))
-    p = np.full(len(sensors), np.nan)
-    for j in np.flatnonzero(eligible):
-        p[j] = (1 + np.count_nonzero(null >= abs(observed[j]))) / (n_permutations + 1)
-    mask = eligible & (p <= alpha)
-    results = pd.DataFrame(dict(band=band, structure=substr, ch_type=ch_type,
-        sensor_index=np.arange(len(sensors)), sensor_names=sensors,
-        t_stat=t_obs, tfce_score=observed, sensor_p_value=p,
-        eligible=eligible, significant=mask, n_subjects=n, method='tfce'))
-    out = paths['cluster_perm_signif_sensors']
-    os.makedirs(out, exist_ok=True)
-    stem = f'{substr}_{band}_{ch_type}_tfce'
-    results.to_csv(op.join(out, f'{stem}_all_sensors-{run_date}.csv'), index=False, mode='x')
-    results.loc[mask].to_csv(op.join(out, f'{stem}_significant_sensors-{run_date}.csv'),
-                             index=False, mode='x')
-    pos = get_topomap_positions(paths, sensors)
-    fig, axes = plt.subplots(2, 2, figsize=(11.7, 8.3))
-    fig.suptitle(f'{substr} | {band} | {ch_type} | TFCE | N={n}, permutations={n_permutations}')
-    for ax, values, marks, title in zip(axes[0], (t_obs, observed),
-            (np.zeros(len(sensors), dtype=bool), mask),
-            ('Original t statistics', 'TFCE scores and corrected sensors')):
-        vmax = max(np.max(np.abs(values)), 1e-9)
-        im, _ = mne.viz.plot_topomap(values, pos, mask=marks,
-            mask_params=dict(marker='o', markerfacecolor='white',
-                             markeredgecolor='black', markersize=6),
-            vlim=(-vmax, vmax), contours=0, image_interp='nearest',
-            cmap='RdBu_r', show=False, axes=ax)
-        ax.set_xlim(left=0)
-        ax.set_title(title)
-        fig.colorbar(im, ax=ax, orientation='horizontal', shrink=.7,
-                     label='Signed TFCE' if ax is axes[0, 1] else 't (from Spearman r)')
-    ax = axes[1, 0]
-    ax.hist(null, bins=30, color='lightgray', edgecolor='gray')
-    ax.axvline(np.quantile(null, 1-alpha), color='black', linestyle='--',
-               label='Null quantile (illustrative)')
-    for j in np.flatnonzero(mask):
-        ax.axvline(abs(observed[j]), color='green', alpha=.6)
-    ax.legend(fontsize=8)
-    ax.set(xlabel='Maximum absolute TFCE score', ylabel='Permutations',
-           title='Two-sided permutation null')
-    ax = axes[1, 1]
-    ax.axis('off')
-    lines = ['TFCE: H=2, E=0.5; exact height integration',
-             f'Alpha={alpha:g} | Tested sensors: {eligible.sum()}',
-             f'Significant sensors: {mask.sum()}',
-             'Sensor       TFCE score    Corrected p']
-    for j in np.flatnonzero(mask)[:14]:
-        lines.append(f'{sensors[j]:12s} {observed[j]:10.3f}    {p[j]:.4f}')
-    if mask.sum() > 14:
-        lines.append('Remaining sensors: see CSV.')
-    if not mask.any():
-        lines.append('No corrected significant sensors.')
-    ax.text(0, 1, '\n'.join(lines), va='top', fontsize=9, family='monospace')
-    fig.tight_layout(rect=(0, 0, 1, .94))
-    try:
-        if report is not None:
-            report.savefig(fig)
-    finally:
-        plt.close(fig)
-    return results
-
-
 def run_cluster_test_from_raw_corr(paths, substr, band, ch_type,
                                    n_permutations=1000, report=None,
                                    run_date=None, alpha=0.05, method='cluster_mass'):
@@ -419,10 +327,6 @@ def run_cluster_test_from_raw_corr(paths, substr, band, ch_type,
     adjacency = adjacency[order][:, order].tocsr()
     central = {f'MEG{site}{suffix}' for site in ('081', '101', '212')}
     eligible = np.array([ch not in central for ch in sensors])
-    if method == 'tfce':
-        return run_tfce_report(paths, substr, band, ch_type, n_permutations,
-            report, run_date, alpha, n, sensors, t_obs, compute_t, yr,
-            adjacency, eligible)
     if method != 'cluster_mass':
         raise ValueError('Unknown inference method')
     threshold = stats.t.ppf(1 - alpha / 2, n - 2)
@@ -529,7 +433,7 @@ def cluster_permutation(method='cluster_mass', n_permutations=10000):
 if __name__ == "__main__":
     import argparse
     parser = argparse.ArgumentParser(description="Two-sided MEG permutation inference")
-    parser.add_argument("--method", choices=["cluster_mass", "tfce"], default="cluster_mass")
+    parser.add_argument("--method", choices=["cluster_mass"], default="cluster_mass")
     parser.add_argument("--n-permutations", type=int, default=10000)
     args = parser.parse_args()
     cluster_permutation(method=args.method, n_permutations=args.n_permutations)
