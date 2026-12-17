@@ -282,7 +282,7 @@ def find_signed_clusters(t, adjacency, eligible, threshold):
 
 
 def run_cluster_test_from_raw_corr(paths, substr, band, ch_type,
-                                   n_permutations=1000, report=None,
+                                   n_permutations=50000, report=None,
                                    run_date=None, alpha=0.05):
     """Two-sided maximum-absolute-cluster-mass permutation test."""
     if ch_type not in ('mag', 'grad') or n_permutations < 1 or not 0 < alpha < 1:
