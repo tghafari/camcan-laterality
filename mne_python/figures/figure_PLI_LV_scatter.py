@@ -1,0 +1,135 @@
+"""Participant-level PLI versus LV scatter plots for Caud-Beta and Hipp-Delta.
+
+Use explicit significant-cluster CSVs from St01. Default frequency selection
+is the full tested band; optional frequency lists select exact spectral bins.
+These plots are descriptive because sensors were selected on the same data.
+"""
+import argparse
+from pathlib import Path
+from datetime import datetime
+import numpy as np
+import pandas as pd
+from scipy.stats import spearmanr
+import matplotlib
+matplotlib.use('Agg')
+import matplotlib.pyplot as plt
+
+BANDS = {'Beta': (14, 40), 'Delta': (1, 4)}
+NAMES = {'Caud': 'Caudate', 'Hipp': 'Hippocampus'}
+
+
+def setup_paths(platform):
+    root = Path('/Volumes/jenseno-sub2ctx/camcan' if platform == 'mac'
+                else '/rds/projects/j/jenseno-sub2ctx/camcan')
+    d = root / 'derivatives'
+    li = d / 'meg/sensor/lateralized_index'
+    return dict(lv=d / 'mri/lateralized_index/lateralization_volumes_no-vol-outliers.csv',
+                bands=li / 'bands',
+                spectra=li / 'all_sensors_all_subs_all_freqs_subtraction_nonoise_no-vol-outliers_combnd-grads')
+
+
+def indexed_csv(path):
+    """Read participant IDs as strings and reject duplicate or missing IDs."""
+    df = pd.read_csv(path, dtype={'subject_ID': str, 'Unnamed: 0': str})
+    if 'subject_ID' not in df:
+        df = df.rename(columns={'Unnamed: 0': 'subject_ID'})
+    if df['subject_ID'].isna().any():
+        raise ValueError(f'Missing participant IDs: {path}')
+    return df.set_index('subject_ID', verify_integrity=True)
+
+
+def plot_association(paths, substr, band, cluster_csv, out, frequencies=None):
+    clusters = pd.read_csv(cluster_csv)
+    if clusters.empty:
+        raise ValueError(f'No significant clusters in {cluster_csv}')
+    if not (clusters['structure'].eq(substr) & clusters['band'].eq(band)).all():
+        raise ValueError(f'Wrong structure or band in {cluster_csv}')
+    if 'significant' in clusters and not clusters['significant'].astype(str).str.lower().eq('true').all():
+        raise ValueError('Use the significant-only St01 CSV')
+    # Plot each cluster separately, avoiding cancellation of opposite signs.
+    li = indexed_csv(paths['bands'] / f'{band}_lateralised_power_allsens_subtraction_nonoise_no-vol-outliers.csv')
+    lv = indexed_csv(paths['lv'])
+    # Reproduce St01 complete-case sample across all band-power columns.
+    merged = li.join(lv[[substr]], how='inner').dropna()
+    merged = merged.apply(pd.to_numeric, errors='raise')
+    if not np.isfinite(merged.to_numpy()).all():
+        raise ValueError('Nonfinite values in St01 sample')
+    for _, row in clusters.iterrows():
+        sensors = list(dict.fromkeys(str(row['sensor_names']).split(';')))
+        pairs = []
+        for sensor in sensors:
+            matches = [c for c in li.columns if c.split('_')[-1] == sensor.strip()]
+            if len(matches) != 1:
+                raise ValueError(f'Expected one pair for {sensor}, got {matches}')
+            pairs.append(matches[0])
+        if 'n_subjects' in row and len(merged) != int(row['n_subjects']):
+            raise ValueError('Participant count differs from St01; check input versions')
+        if frequencies is None:
+            pli = merged[pairs].mean(axis=1)
+            freq_label = f'{BANDS[band][0]}-{BANDS[band][1]} Hz (full band)'
+        else:
+            # Exact half-Hz bins from participant-level spectra, not r spectra.
+            lo, hi = BANDS[band]
+            if not frequencies or any(not np.isfinite(f) or f < lo or f > hi for f in frequencies):
+                raise ValueError(f'Frequency bins must be within {band}')
+            frequencies = sorted(set(frequencies))
+            per_pair = []
+            for pair in pairs:
+                spec = indexed_csv(paths['spectra'] / f'{pair}.csv')
+                mapping = {float(c): c for c in spec.columns}
+                cols = [mapping[f] for f in frequencies]
+                values = spec.reindex(merged.index)[cols].apply(pd.to_numeric, errors='raise')
+                if not np.isfinite(values.to_numpy()).all():
+                    raise ValueError(f'Missing/nonfinite selected spectral data: {pair}')
+                per_pair.append(values.mean(axis=1))
+            pli = pd.concat(per_pair, axis=1).mean(axis=1)
+            freq_label = ', '.join(f'{f:g}' for f in frequencies) + ' Hz'
+        data = pd.DataFrame({'LV': merged[substr], 'mean_PLI': pli})
+        if len(data) < 3 or data.nunique().min() < 2:
+            raise ValueError('Insufficient variation for scatter correlation')
+        rho = spearmanr(data['LV'], data['mean_PLI']).statistic
+        fig, ax = plt.subplots(figsize=(3.5, 3.2))
+        color = '#4393c3' if rho < 0 else '#d6604d'
+        ax.scatter(data['LV'], data['mean_PLI'], s=9, alpha=.55,
+                   color=color, edgecolors='none')
+        ax.axhline(0, color='0.6', lw=.5)
+        ax.axvline(0, color='0.6', lw=.5)
+        ax.set_xlabel(f'{NAMES[substr]} LV', fontsize=9)
+        ax.set_ylabel(f'Mean {band.lower()} PLI', fontsize=9)
+        ax.set_title(f'{NAMES[substr]} - {band}', fontsize=9)
+        ax.text(.04, .96, f'Spearman r = {rho:.3f}\nN = {len(data)}',
+                transform=ax.transAxes, va='top', fontsize=9)
+        ax.tick_params(labelsize=9)
+        fig.tight_layout()
+        stem = f'{substr}_{band}_{sensors[0][-1]}_{row["cluster"]}'
+        for ext in ('png', 'tiff', 'svg'):
+            fig.savefig(out / f'{stem}.{ext}', dpi=800, bbox_inches='tight')
+        plt.close(fig)
+        data.to_csv(out / f'{stem}_participants.csv')
+        (out / f'{stem}_selection.txt').write_text(
+            f'Cluster source: {cluster_csv}\nPairs: {pairs}\nFrequencies: {freq_label}\n'
+            f'N: {len(data)}\nDescriptive Spearman r: {rho:.6f}\n'
+            'Selected on same dataset; no independent significance test.\n')
+        print(f'{stem}: N={len(data)}, r={rho:.3f}; {freq_label}')
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--caud-csv', type=Path, required=True)
+    parser.add_argument('--hipp-csv', type=Path, required=True)
+    parser.add_argument('--caud-frequencies', type=float, nargs='+')
+    parser.add_argument('--hipp-frequencies', type=float, nargs='+')
+    parser.add_argument('--platform', choices=['mac', 'bluebear'], default='mac')
+    parser.add_argument('--out-dir', type=Path, default=Path('PLI_LV_scatterplots'))
+    args = parser.parse_args()
+    out = args.out_dir / datetime.now().strftime('%Y%m%d-%H%M%S')
+    out.mkdir(parents=True, exist_ok=False)
+    plt.rcParams.update({'font.family': 'Arial', 'svg.fonttype': 'none'})
+    paths = setup_paths(args.platform)
+    plot_association(paths, 'Caud', 'Beta', args.caud_csv, out, args.caud_frequencies)
+    plot_association(paths, 'Hipp', 'Delta', args.hipp_csv, out, args.hipp_frequencies)
+    print(f'Saved to {out.resolve()}')
+
+
+if __name__ == '__main__':
+    main()
