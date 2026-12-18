@@ -13,6 +13,8 @@ from scipy.stats import spearmanr
 import matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
+from matplotlib.backends.backend_pdf import PdfPages
+from textwrap import wrap
 
 BANDS = {'Beta': (14, 40), 'Delta': (1, 4)}
 NAMES = {'Caud': 'Caudate', 'Hipp': 'Hippocampus'}
@@ -54,7 +56,7 @@ def indexed_csv(path):
     return df.set_index('subject_ID', verify_integrity=True)
 
 
-def plot_association(paths, substr, band, cluster_csv, out, frequencies=None):
+def plot_association(paths, substr, band, cluster_csv, out, frequencies=None, report=None):
     clusters = pd.read_csv(cluster_csv)
     if clusters.empty:
         raise ValueError(f'No significant clusters in {cluster_csv}')
@@ -122,10 +124,41 @@ def plot_association(paths, substr, band, cluster_csv, out, frequencies=None):
             fig.savefig(out / f'{stem}.{ext}', dpi=800, bbox_inches='tight')
         plt.close(fig)
         data.to_csv(out / f'{stem}_participants.csv')
-        (out / f'{stem}_selection.txt').write_text(
-            f'Cluster source: {cluster_csv}\nPairs: {pairs}\nFrequencies: {freq_label}\n'
-            f'N: {len(data)}\nDescriptive Spearman r: {rho:.6f}\n'
-            'Selected on same dataset; no independent significance test.\n')
+        if report is not None:
+            # One report page per cluster; preserve the standalone plot style.
+            page = plt.figure(figsize=(8.27, 11.69))
+            page.suptitle(f'{NAMES[substr]} - {band} | {row["cluster"]}',
+                          fontsize=16, y=.96)
+            plot_ax = page.add_axes([.19, .53, .62, .36])
+            plot_ax.scatter(data['LV'], data['mean_PLI'], s=9, alpha=.55,
+                            color=color, edgecolors='none')
+            plot_ax.axhline(0, color='0.6', lw=.5)
+            plot_ax.axvline(0, color='0.6', lw=.5)
+            plot_ax.set_xlabel(f'{NAMES[substr]} LV')
+            plot_ax.set_ylabel(f'Mean {band.lower()} PLI')
+            plot_ax.tick_params(labelsize=9)
+            lines = [
+                f'Participants: {len(data)}',
+                f'Descriptive Spearman r: {rho:.6f}',
+                f'St01 corrected cluster p: {row.get("cluster_p_value", "Not recorded")}',
+                f'Method: {row.get("method", "Not recorded")} | q: {row.get("t_power", "Not recorded")}',
+                f'Frequency selection: {freq_label}',
+                f'Sensor pairs ({len(pairs)}): ' + ', '.join(pairs),
+                f'Cluster source: {cluster_csv}',
+                'Sensors selected on the same dataset; scatter correlation is descriptive, not an independent significance test.',
+            ]
+            # Paginate metadata rather than clipping long paths or sensor lists.
+            wrapped = [line for item in lines for line in wrap(item, width=85)]
+            for offset in range(0, len(wrapped), 23):
+                current = page if offset == 0 else plt.figure(figsize=(8.27, 11.69))
+                if offset:
+                    current.suptitle(f'{NAMES[substr]} - {band} | {row["cluster"]} (continued)',
+                                     fontsize=14, y=.96)
+                current.text(.08, .46 if offset == 0 else .90,
+                             '\n'.join(wrapped[offset:offset+23]),
+                             fontsize=9, va='top', linespacing=1.4)
+                report.savefig(current)
+                plt.close(current)
         print(f'{stem}: N={len(data)}, r={rho:.3f}; {freq_label}')
 
 
@@ -150,8 +183,11 @@ def main():
     out = args.out_dir / datetime.now().strftime('%Y%m%d-%H%M%S')
     out.mkdir(parents=True, exist_ok=False)
     plt.rcParams.update({'font.family': 'Arial', 'svg.fonttype': 'none'})
-    plot_association(paths, 'Caud', 'Beta', caud_csv, out, args.caud_frequencies)
-    plot_association(paths, 'Hipp', 'Delta', hipp_csv, out, args.hipp_frequencies)
+    report_path = out / 'PLI_LV_scatter_report.pdf'
+    with PdfPages(report_path) as report:
+        plot_association(paths, 'Caud', 'Beta', caud_csv, out, args.caud_frequencies, report=report)
+        plot_association(paths, 'Hipp', 'Delta', hipp_csv, out, args.hipp_frequencies, report=report)
+    print(f'PDF report: {report_path.resolve()}')
     print(f'Saved to {out.resolve()}')
 
 
