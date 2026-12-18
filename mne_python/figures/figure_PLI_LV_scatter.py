@@ -185,7 +185,9 @@ def main():
     parser.add_argument('--hipp-frequencies', type=float, nargs='+')
     parser.add_argument('--platform', choices=['mac', 'bluebear'], default='mac')
     parser.add_argument('--rds-root', type=Path, help='Override mounted CamCAN root')
-    parser.add_argument('--out-dir', type=Path, default=Path('/Users/taraghafari/Desktop/Desktop - Tara’s MacBook Pro/BEAR_outage/CamCAN/manuscript/Figures/PLI_LV_scatterplots'))
+    parser.add_argument('--out-dir', type=Path,
+                        default=Path('/Users/taraghafari/Desktop/Desktop - Tara’s MacBook Pro/BEAR_outage/CamCAN/manuscript/Figures/PLI_LV_scatterplots'),
+                        help='Output directory; a timestamped subfolder is created')
     args = parser.parse_args()
     paths = setup_paths(args.platform, args.rds_root)
     caud_csv = args.caud_csv or paths['clusters'] / DEFAULT_CAUD_CSV
