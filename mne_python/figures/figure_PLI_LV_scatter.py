@@ -9,7 +9,7 @@ from pathlib import Path
 from datetime import datetime
 import numpy as np
 import pandas as pd
-from scipy.stats import spearmanr
+from scipy.stats import spearmanr, linregress
 import matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
@@ -54,6 +54,20 @@ def indexed_csv(path):
     if df['subject_ID'].isna().any():
         raise ValueError(f'Missing participant IDs: {path}')
     return df.set_index('subject_ID', verify_integrity=True)
+
+
+def add_regression_line(ax, data, rho, annotate=True):
+    """Draw descriptive OLS fit on raw values; annotate Spearman rank r."""
+    x = data['LV'].to_numpy()
+    y = data['mean_PLI'].to_numpy()
+    fit = linregress(x, y)
+    x_line = np.array([x.min(), x.max()])
+    ax.plot(x_line, fit.intercept + fit.slope * x_line,
+            color='#333333', linewidth=1.3, zorder=4)
+    if annotate:
+        ax.text(.04, .96, f'Spearman r = {rho:.3f}\nN = {len(data)}',
+                transform=ax.transAxes, va='top', fontsize=9,
+                bbox=dict(facecolor='white', edgecolor='none', alpha=.8))
 
 
 def plot_association(paths, substr, band, cluster_csv, out, frequencies=None, report=None):
@@ -115,8 +129,7 @@ def plot_association(paths, substr, band, cluster_csv, out, frequencies=None, re
         ax.set_xlabel(f'{NAMES[substr]} LV', fontsize=9)
         ax.set_ylabel(f'Mean {band.lower()} PLI', fontsize=9)
         ax.set_title(f'{NAMES[substr]} - {band}', fontsize=9)
-        ax.text(.04, .96, f'Spearman r = {rho:.3f}\nN = {len(data)}',
-                transform=ax.transAxes, va='top', fontsize=9)
+        add_regression_line(ax, data, rho)
         ax.tick_params(labelsize=9)
         fig.tight_layout()
         stem = f'{substr}_{band}_{sensors[0][-1]}_{row["cluster"]}'
@@ -137,9 +150,11 @@ def plot_association(paths, substr, band, cluster_csv, out, frequencies=None, re
             plot_ax.set_xlabel(f'{NAMES[substr]} LV')
             plot_ax.set_ylabel(f'Mean {band.lower()} PLI')
             plot_ax.tick_params(labelsize=9)
+            add_regression_line(plot_ax, data, rho)
             lines = [
                 f'Participants: {len(data)}',
                 f'Descriptive Spearman r: {rho:.6f}',
+                'Line: ordinary least-squares fit to raw LV and PLI (descriptive).',
                 f'St01 corrected cluster p: {row.get("cluster_p_value", "Not recorded")}',
                 f'Method: {row.get("method", "Not recorded")} | q: {row.get("t_power", "Not recorded")}',
                 f'Frequency selection: {freq_label}',
