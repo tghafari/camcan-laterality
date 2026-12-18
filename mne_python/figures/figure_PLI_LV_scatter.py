@@ -16,14 +16,30 @@ import matplotlib.pyplot as plt
 
 BANDS = {'Beta': (14, 40), 'Delta': (1, 4)}
 NAMES = {'Caud': 'Caudate', 'Hipp': 'Hippocampus'}
+DEFAULT_CAUD_CSV = 'Caud_Beta_grad_signif_sensors_after_cluster_perm-17122026-101846.csv'
+DEFAULT_HIPP_CSV = 'Hipp_Delta_grad_signif_sensors_after_cluster_perm-17122026-094722.csv'
 
 
-def setup_paths(platform):
-    root = Path('/Volumes/jenseno-sub2ctx/camcan' if platform == 'mac'
-                else '/rds/projects/j/jenseno-sub2ctx/camcan')
+def setup_paths(platform, rds_root=None):
+    """Resolve mounted RDS paths, not SMB URLs, with an optional root override."""
+    if rds_root is not None:
+        root = Path(rds_root).expanduser()
+    elif platform == 'bluebear':
+        root = Path('/rds/projects/j/jenseno-sub2ctx/camcan')
+    else:
+        candidates = [
+            Path('/Volumes/jenseno-sub2ctx/camcan'),
+            Path('/Volumes/rdsprojects/j/jenseno-sub2ctx/camcan'),
+            Path('/Volumes/jenseno-sub2ctx-1/camcan'),
+        ]
+        root = next((p for p in candidates if (p / 'derivatives').is_dir()), candidates[0])
+    if not (root / 'derivatives').is_dir():
+        raise FileNotFoundError(f'RDS data root not found: {root}. Mount the SMB share or use --rds-root.')
+
     d = root / 'derivatives'
     li = d / 'meg/sensor/lateralized_index'
-    return dict(lv=d / 'mri/lateralized_index/lateralization_volumes_no-vol-outliers.csv',
+    return dict(clusters=d / 'correlations/sensor_bands/bands_significant_sensors_cluster-perm',
+                lv=d / 'mri/lateralized_index/lateralization_volumes_no-vol-outliers.csv',
                 bands=li / 'bands',
                 spectra=li / 'all_sensors_all_subs_all_freqs_subtraction_nonoise_no-vol-outliers_combnd-grads')
 
@@ -115,19 +131,27 @@ def plot_association(paths, substr, band, cluster_csv, out, frequencies=None):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--caud-csv', type=Path, required=True)
-    parser.add_argument('--hipp-csv', type=Path, required=True)
+    parser.add_argument('--caud-csv', type=Path, help='Override default Caud-Beta cluster CSV')
+    parser.add_argument('--hipp-csv', type=Path, help='Override default Hipp-Delta cluster CSV')
     parser.add_argument('--caud-frequencies', type=float, nargs='+')
     parser.add_argument('--hipp-frequencies', type=float, nargs='+')
     parser.add_argument('--platform', choices=['mac', 'bluebear'], default='mac')
+    parser.add_argument('--rds-root', type=Path, help='Override mounted CamCAN root')
     parser.add_argument('--out-dir', type=Path, default=Path('PLI_LV_scatterplots'))
     args = parser.parse_args()
+    paths = setup_paths(args.platform, args.rds_root)
+    caud_csv = args.caud_csv or paths['clusters'] / DEFAULT_CAUD_CSV
+    hipp_csv = args.hipp_csv or paths['clusters'] / DEFAULT_HIPP_CSV
+    for csv in (caud_csv, hipp_csv):
+        if not csv.is_file():
+            raise FileNotFoundError(f'Cluster CSV not found: {csv}. Check RDS mount or override CSV path.')
+    print(f'Caudate cluster CSV: {caud_csv}')
+    print(f'Hippocampus cluster CSV: {hipp_csv}')
     out = args.out_dir / datetime.now().strftime('%Y%m%d-%H%M%S')
     out.mkdir(parents=True, exist_ok=False)
     plt.rcParams.update({'font.family': 'Arial', 'svg.fonttype': 'none'})
-    paths = setup_paths(args.platform)
-    plot_association(paths, 'Caud', 'Beta', args.caud_csv, out, args.caud_frequencies)
-    plot_association(paths, 'Hipp', 'Delta', args.hipp_csv, out, args.hipp_frequencies)
+    plot_association(paths, 'Caud', 'Beta', caud_csv, out, args.caud_frequencies)
+    plot_association(paths, 'Hipp', 'Delta', hipp_csv, out, args.hipp_frequencies)
     print(f'Saved to {out.resolve()}')
 
 
