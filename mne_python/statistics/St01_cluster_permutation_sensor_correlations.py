@@ -269,6 +269,43 @@ def find_custom_adjacency(info, ch_type, plot_all=False):
 
     return adjacency, names
 
+def inspect_adjacency(adjacency, sensors, eligible, out_dir, stem):
+    """Export the exact eligible sensor graph used for clustering, without modifying it."""
+    indices = np.flatnonzero(eligible)
+    names = [sensors[i] for i in indices]
+    if not names:
+        raise ValueError("No eligible sensors for adjacency inspection")
+    graph = adjacency[indices][:, indices].copy().tocsr()
+    graph.setdiag(0)
+    graph.eliminate_zeros()
+    binary = graph.toarray() != 0
+    counts = binary.sum(axis=1)
+    components, labels = connected_components(graph, directed=False)
+    print(f"Adjacency {stem}: {len(names)} eligible sensors; "
+          f"neighbours min={counts.min()}, max={counts.max()}, mean={counts.mean():.2f}; "
+          f"connected components={components}; symmetric={np.array_equal(binary, binary.T)}")
+    rows = []
+    for i, name in enumerate(names):
+        neighbours = [names[j] for j in np.flatnonzero(binary[i])]
+        print(f"  {name}: {len(neighbours)} neighbours -> {neighbours}")
+        rows.append(dict(sensor=name, n_neighbours=len(neighbours),
+                         neighbours=';'.join(neighbours), component=int(labels[i])))
+    os.makedirs(out_dir, exist_ok=True)
+    pd.DataFrame(rows).to_csv(op.join(out_dir, f'{stem}_neighbours.csv'), index=False)
+    pd.DataFrame(binary.astype(int), index=names, columns=names).to_csv(
+        op.join(out_dir, f'{stem}_matrix.csv'), index_label='sensor')
+    fig, ax = plt.subplots(figsize=(12, 12))
+    try:
+        ax.imshow(binary, cmap='Greys', interpolation='nearest', vmin=0, vmax=1)
+        ax.set_xticks(np.arange(len(names)), labels=names, rotation=90, fontsize=7)
+        ax.set_yticks(np.arange(len(names)), labels=names, fontsize=7)
+        ax.set_title(f'{stem}: eligible sensor adjacency (diagonal removed)')
+        fig.tight_layout()
+        fig.savefig(op.join(out_dir, f'{stem}_matrix.png'), dpi=300)
+    finally:
+        plt.close(fig)
+
+
 def find_signed_clusters(t, adjacency, eligible, threshold):
     """Find connected components separately for positive and negative t values."""
     clusters = []
@@ -307,7 +344,8 @@ def resolve_t_power(method, t_power):
 
 def run_cluster_test_from_raw_corr(paths, substr, band, ch_type,
                                    n_permutations=1000, report=None,
-                                   run_date=None, alpha=0.05, method='cluster_mass', t_power=None):
+                                   run_date=None, alpha=0.05, method='cluster_mass', t_power=None,
+                                   inspect=False, adjacency_only=False):
     """Two-sided permutation test using the maximum absolute cluster statistic."""
     t_power = resolve_t_power(method, t_power)
     statistic_label = f"Generalised cluster statistic (q={t_power:g})" if method == "generalised" else "Cluster mass (q=1)"
@@ -353,6 +391,13 @@ def run_cluster_test_from_raw_corr(paths, substr, band, ch_type,
     adjacency = adjacency[order][:, order].tocsr()
     central = {f'MEG{site}{suffix}' for site in ('081', '101', '212')}
     eligible = np.array([ch not in central for ch in sensors])
+    if inspect or adjacency_only:
+        diagnostic_dir = op.join(paths['cluster_perm_signif_sensors'],
+                                 f'adjacency_diagnostics-{run_date}')
+        inspect_adjacency(adjacency, sensors, eligible, diagnostic_dir,
+                          f'{substr}_{band}_{ch_type}')
+    if adjacency_only:
+        return
     threshold = stats.t.ppf(1 - alpha / 2, n - 2)
     clusters = find_signed_clusters(t_obs, adjacency, eligible, threshold)
     rng = np.random.RandomState(42)
@@ -438,7 +483,8 @@ def run_cluster_test_from_raw_corr(paths, substr, band, ch_type,
     return results
 
 
-def cluster_permutation(method='cluster_mass', n_permutations=10000, t_power=None):
+def cluster_permutation(method='cluster_mass', n_permutations=10000, t_power=None,
+                        inspect=False, adjacency_only=False):
     """Run all combinations and save a single multipage PDF report."""
     t_power = resolve_t_power(method, t_power)
     report_method = method if method == "cluster_mass" else f"{method}_q{t_power:g}"
@@ -452,13 +498,21 @@ def cluster_permutation(method='cluster_mass', n_permutations=10000, t_power=Non
     substrs = ['Thal', 'Caud', 'Puta', 'Pall', 'Hipp', 'Amyg', 'Accu']
     bands = ['Delta', 'Theta', 'Alpha', 'Beta']
     ch_types = ['grad', 'mag']
+    if adjacency_only:
+        for substr, band, ch_type in product(substrs, bands, ch_types):
+            run_cluster_test_from_raw_corr(paths, substr, band, ch_type,
+                run_date=run_date, method=method, t_power=t_power,
+                n_permutations=n_permutations, adjacency_only=True)
+        print(f"Adjacency diagnostics saved: {op.join(out, f'adjacency_diagnostics-{run_date}')}")
+        return
     with PdfPages(report_path) as report:
         combinations = list(product(substrs, bands, ch_types))
         for i, (substr, band, ch_type) in enumerate(combinations, 1):
             print(f'[{i}/{len(combinations)}] Running {substr}-{band}-{ch_type}', flush=True)
             run_cluster_test_from_raw_corr(paths, substr, band, ch_type,
                                            report=report, run_date=run_date,
-                                           method=method, n_permutations=n_permutations, t_power=t_power)
+                                           method=method, n_permutations=n_permutations, t_power=t_power,
+                                           inspect=inspect)
     print(f'Report saved: {report_path}')
 
 
@@ -469,5 +523,10 @@ if __name__ == "__main__":
     parser.add_argument("--n-permutations", type=int, default=10000)
     parser.add_argument("--t-power", type=float, default=None,
                         help="Cluster exponent: default 1 for mass, 0.5 for generalised")
+    parser.add_argument('--inspect-adjacency', action='store_true',
+                        help='Export adjacency diagnostics alongside permutation results')
+    parser.add_argument('--adjacency-only', action='store_true',
+                        help='Inspect adjacency without running permutations or creating a report')
     args = parser.parse_args()
-    cluster_permutation(method=args.method, n_permutations=args.n_permutations, t_power=args.t_power)
+    cluster_permutation(method=args.method, n_permutations=args.n_permutations, t_power=args.t_power,
+                        inspect=args.inspect_adjacency, adjacency_only=args.adjacency_only)
