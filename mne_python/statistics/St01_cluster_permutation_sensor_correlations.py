@@ -343,7 +343,7 @@ def resolve_t_power(method, t_power):
 
 
 def run_cluster_test_from_raw_corr(paths, substr, band, ch_type,
-                                   n_permutations=1000, report=None,
+                                   n_permutations=10000, report=None,
                                    run_date=None, alpha=0.05, method='cluster_mass', t_power=None,
                                    inspect=False, adjacency_only=False):
     """Two-sided permutation test using the maximum absolute cluster statistic."""
