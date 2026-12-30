@@ -269,7 +269,29 @@ def find_custom_adjacency(info, ch_type, plot_all=False):
 
     return adjacency, names
 
-def inspect_adjacency(paths, adjacency, sensors, eligible, out_dir, ch_type):
+def alternative_grad_adjacencies(paths, sensors):
+    """Return two site-level alternatives, aligned to combined grad names."""
+    raw = mne.io.read_raw_fif(paths['sample_meg_file'], preload=False, verbose=False)
+    try:
+        mag_adj, mag_names = find_ch_adjacency(raw.info, ch_type='mag')
+        mag_order = [mag_names.index(ch[:-1] + '1') for ch in sensors]
+        mapped = sparse.csr_matrix(mag_adj)[mag_order][:, mag_order]
+        grad_adj, grad_names = find_ch_adjacency(raw.info, ch_type='grad')
+        # Each combined site represents both orthogonal planar channels.
+        # A site edge exists if any of the four channel pairs is adjacent.
+        order = [grad_names.index(ch[:-1] + suffix)
+                 for ch in sensors for suffix in ('2', '3')]
+        full = sparse.csr_matrix(grad_adj)[order][:, order].toarray() != 0
+        n = len(sensors)
+        collapsed = full.reshape(n, 2, n, 2).any(axis=(1, 3))
+        collapsed = collapsed | collapsed.T
+        return mapped.tocsr(), sparse.csr_matrix(collapsed)
+    finally:
+        raw.close()
+
+
+def inspect_adjacency(paths, adjacency, sensors, eligible, out_dir, ch_type,
+                      ax=None, pos=None):
     """Draw the actual eligible clustering graph on a projected MEG head."""
     indices = np.flatnonzero(eligible)
     names = [sensors[i] for i in indices]
@@ -281,14 +303,19 @@ def inspect_adjacency(paths, adjacency, sensors, eligible, out_dir, ch_type):
     binary = graph.toarray() != 0
     # Clustering uses directed=False, so draw the undirected union of edges.
     binary = binary | binary.T
-    pos = get_topomap_positions(paths, names)
+    if pos is None:
+        pos = get_topomap_positions(paths, names)
     counts = binary.sum(axis=1)
     components, _ = connected_components(graph, directed=False)
     print(f"{ch_type}: {len(names)} eligible sensors, "
           f"{np.triu(binary, 1).sum()} edges, {components} components; "
           f"neighbours min={counts.min()}, max={counts.max()}, mean={counts.mean():.2f}")
     os.makedirs(out_dir, exist_ok=True)
-    fig, ax = plt.subplots(figsize=(7, 7))
+    standalone = ax is None
+    if standalone:
+        fig, ax = plt.subplots(figsize=(7, 7))
+    else:
+        fig = ax.figure
     try:
         # Use MNE's head outline in the same coordinate system as the data.
         mne.viz.plot_topomap(np.zeros(len(names)), pos, axes=ax, show=False,
@@ -302,12 +329,14 @@ def inspect_adjacency(paths, adjacency, sensors, eligible, out_dir, ch_type):
                    edgecolors='white', linewidths=.4, zorder=5)
         ax.set_title(f"{ch_type.upper()} | {len(names)} eligible sensors | "
                      f"{np.triu(binary, 1).sum()} connections")
-        fig.tight_layout()
-        for ext in ('png', 'svg', 'tiff'):
-            fig.savefig(op.join(out_dir, f'{ch_type}_adjacency_connections.{ext}'),
-                        dpi=300, bbox_inches='tight')
+        if standalone:
+            fig.tight_layout()
+            for ext in ('png', 'svg', 'tiff'):
+                fig.savefig(op.join(out_dir, f'{ch_type}_adjacency_connections.{ext}'),
+                            dpi=300, bbox_inches='tight')
     finally:
-        plt.close(fig)
+        if standalone:
+            plt.close(fig)
 
 
 def plot_adjacency_once(paths, out_dir):
@@ -338,7 +367,24 @@ def plot_adjacency_once(paths, out_dir):
         adjacency = adjacency[order][:, order].tocsr()
         central = {f'MEG{site}{suffix}' for site in ('081', '101', '212')}
         eligible = np.array([ch not in central for ch in sensors])
-        inspect_adjacency(paths, adjacency, sensors, eligible, out_dir, ch_type)
+        if ch_type == 'mag':
+            inspect_adjacency(paths, adjacency, sensors, eligible, out_dir, ch_type)
+        else:
+            mapped, collapsed = alternative_grad_adjacencies(paths, sensors)
+            pos = get_topomap_positions(paths, [ch for ch, keep in zip(sensors, eligible) if keep])
+            fig, axes = plt.subplots(1, 3, figsize=(18, 6))
+            try:
+                for ax, graph, label in zip(axes, (adjacency, mapped, collapsed),
+                        ('grad_original', 'grad_magnetometer', 'grad_collapsed')):
+                    inspect_adjacency(paths, graph, sensors, eligible, out_dir,
+                                      label, ax=ax, pos=pos)
+                fig.suptitle('Combined gradiometer adjacency comparison', fontsize=16)
+                fig.tight_layout(rect=(0, 0, 1, .94))
+                for ext in ('png', 'svg', 'tiff'):
+                    fig.savefig(op.join(out_dir, f'grad_adjacency_comparison.{ext}'),
+                                dpi=300, bbox_inches='tight')
+            finally:
+                plt.close(fig)
 
 
 def find_signed_clusters(t, adjacency, eligible, threshold):
@@ -549,9 +595,9 @@ if __name__ == "__main__":
     parser.add_argument("--t-power", type=float, default=None,
                         help="Cluster exponent: default 1 for mass, 0.5 for generalised")
     parser.add_argument('--inspect-adjacency', action='store_true',
-                        help='Save two sensor connection plots alongside permutation results')
+                        help='Save magnetometer and three-panel grad adjacency comparison alongside results')
     parser.add_argument('--adjacency-only', '--adjacenct-only', action='store_true',
-                        help='Save magnetometer and gradiometer connection plots without permutations')
+                        help='Compare three grad adjacency definitions and plot mags without permutations')
     args = parser.parse_args()
     cluster_permutation(method=args.method, n_permutations=args.n_permutations, t_power=args.t_power,
                         inspect=args.inspect_adjacency, adjacency_only=args.adjacency_only)
