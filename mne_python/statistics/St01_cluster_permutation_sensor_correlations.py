@@ -522,10 +522,16 @@ def run_cluster_test_from_raw_corr(paths, substr, band, ch_type,
     stem = f'{substr}_{band}_{ch_type}'
     if method == 'generalised':
         stem += f'_generalised_q{t_power:g}'
-    results.to_csv(op.join(out, f'{stem}_all_clusters-{run_date}.csv'), index=False, mode='x')
-    results.loc[results['significant'].astype(bool)].to_csv(
-        op.join(out, f'{stem}_signif_sensors_after_cluster_perm-{run_date}.csv'),
-        index=False, mode='x')
+    # Export CSVs only for relationships with at least one corrected significant cluster.
+    significant_results = results.loc[results['significant'].astype(bool)]
+    if not significant_results.empty:
+        results.to_csv(op.join(out, f'{stem}_all_clusters-{run_date}.csv'),
+                       index=False, mode='x')
+        significant_results.to_csv(
+            op.join(out, f'{stem}_signif_sensors_after_cluster_perm-{run_date}.csv'),
+            index=False, mode='x')
+    else:
+        print(f'{stem}: no significant clusters; skipping CSV exports.')
     pos = get_topomap_positions(paths, sensors)
     fig, axes = plt.subplots(2, 2, figsize=(11.7, 8.3))
     fig.suptitle(f'{substr} | {band} | {ch_type}   —   {statistic_label} | N={n}, permutations={n_permutations}')
