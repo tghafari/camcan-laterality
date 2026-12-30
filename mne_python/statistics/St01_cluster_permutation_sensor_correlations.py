@@ -415,7 +415,8 @@ def find_signed_clusters(t, adjacency, eligible, threshold, min_cluster_size=1):
 
 def run_cluster_test_from_raw_corr(paths, substr, band, ch_type,
                                    n_permutations=10000, report=None,
-                                   run_date=None, alpha=0.05, min_cluster_size=1):
+                                   run_date=None, alpha=0.05, min_cluster_size=1,
+                                   joint=None):
     """Two-sided permutation test using maximum absolute conventional cluster mass."""
     if ch_type not in ('mag', 'grad') or n_permutations < 1 or not 0 < alpha < 1:
         raise ValueError("Invalid sensor type, permutation count or alpha")
@@ -436,6 +437,17 @@ def run_cluster_test_from_raw_corr(paths, substr, band, ch_type,
                       validate='one_to_one')
     all_power = [c for c in li.columns if c != 'subject_ID']
     merged = merged.dropna(subset=all_power + [substr])
+    if joint is not None:
+        # Preserve the first relationship's participant order. Every subsequent
+        # relationship must contain exactly the same IDs, not merely the same N.
+        ids = merged['subject_ID'].tolist()
+        if merged['subject_ID'].isna().any():
+            raise ValueError('Missing participant ID in global permutation sample')
+        if 'ids' not in joint:
+            joint['ids'] = ids
+        elif set(ids) != set(joint['ids']):
+            raise ValueError('Global permutation requires identical complete-case participants across all 28 tests. Harmonise input samples before rerunning.')
+        merged = merged.set_index('subject_ID').loc[joint['ids']].reset_index()
     x = merged[pairs].to_numpy(dtype=float)
     y = merged[substr].to_numpy(dtype=float)
     n = len(y)
@@ -472,9 +484,14 @@ def run_cluster_test_from_raw_corr(paths, substr, band, ch_type,
     rng = np.random.RandomState(42)
     null = np.zeros(n_permutations)
     for i in range(n_permutations):
-        t_null = compute_t(rng.permutation(yr))
+        # Resetting the same RNG seed for each relationship and using the same
+        # ordered IDs gives the identical index permutation at iteration i.
+        # This jointly permutes the seven LV variables relative to all PLIs.
+        t_null = compute_t(yr[rng.permutation(n)])
         shuffled = find_signed_clusters(t_null, adjacency, eligible, threshold, min_cluster_size)
         null[i] = max((abs(t_null[c].sum()) for c in shuffled), default=0.)
+    if joint is not None:
+        joint['maxima'] = np.maximum(joint.get('maxima', np.zeros(n_permutations)), null)
     rows = []
     mask = np.zeros(len(sensors), dtype=bool)
     initial = eligible & (np.abs(t_obs) > threshold)
@@ -543,7 +560,7 @@ def run_cluster_test_from_raw_corr(paths, substr, band, ch_type,
              f"Cluster alpha: {alpha:g} | Tested sensors: {eligible.sum()}",
              f"Significant clusters: {int(mask.any()) if not rows else sum(r['significant'] for r in rows)}",
              "Cluster     Signed mass  Corrected p",
-             "(Within relationship; see final FDR summary)"]
+             "(Within relationship; see final FDR/global summary)"]
     lines += [f"{r['cluster']:12s} {r['cluster_mass']:9.2f}     {r['cluster_p_value']:.4f}"
               + (" *" if r['significant'] else "") for r in rows[:14]]
     if len(rows) > 14:
@@ -586,26 +603,27 @@ def summarise_grad_fdr(records, out, run_date, min_cluster_size, n_permutations,
     summary['min_cluster_size'] = min_cluster_size
     summary['n_permutations'] = n_permutations
     summary = summary.sort_values('relationship_p', kind='stable')
-    filename = op.join(out, f'grad_relationships_FDR_BH-min{min_cluster_size}-{run_date}.csv')
+    filename = op.join(out, f'grad_relationships_FDR_BH_global-min{min_cluster_size}-{run_date}.csv')
     summary.to_csv(filename, index=False, mode='x')
     fig, ax = plt.subplots(figsize=(11.7, 8.3))
     try:
         ax.axis('off')
-        fig.suptitle('Gradiometer relationships: Benjamini-Hochberg FDR (28 tests)', fontsize=15)
+        fig.suptitle('Gradiometer relationships: BH FDR and global permutation (28 tests)', fontsize=15)
         ax.set_title(f'7 structures × 4 bands | {n_permutations:,} permutations | minimum {min_cluster_size} sensors', fontsize=10)
         cells = [[r.structure, r.band, f'{r.relationship_p:.6f}',
-                  f'{r.p_fdr_bh:.6f}', 'Yes' if r.significant_fdr else 'No']
+                  f'{r.p_fdr_bh:.6f}', f'{r.p_global_perm:.6f}',
+                  'Yes' if r.significant_fdr else 'No', 'Yes' if r.significant_global else 'No']
                  for r in summary.itertuples()]
         table = ax.table(cellText=cells, colLabels=['Structure', 'Band', 'Cluster-corrected p',
-                         'BH-adjusted p', 'FDR significant'], cellLoc='center',
+                         'BH-adjusted p', 'Global perm p', 'FDR significant', 'Global significant'], cellLoc='center',
                          bbox=[0, .09, 1, .86])
         table.auto_set_font_size(False)
         table.set_fontsize(9)
         for i, significant in enumerate(summary['significant_fdr'], 1):
             if significant:
-                for j in range(5):
+                for j in range(7):
                     table[i, j].set_facecolor('#e0eee0')
-        ax.text(0, .045, 'Relationship-level inference only; individual cluster pages show within-relationship correction.',
+        ax.text(0, .045, 'Summary p-values refer to relationships; individual pages show within-relationship correction.',
                 transform=ax.transAxes, fontsize=9)
         ax.text(0, .015, 'BH assumes independence or suitable positive dependence. No observed clusters: p = 1.',
                 transform=ax.transAxes, fontsize=9)
@@ -625,7 +643,7 @@ def cluster_permutation(n_permutations=10000, min_cluster_size=1,
     out = paths['cluster_perm_signif_sensors']
     os.makedirs(out, exist_ok=True)
     run_date = datetime.now().strftime('%d%m%Y-%H%M%S')
-    report_path = op.join(out, f'cluster_permutation_report-cluster_mass-grad-FDR-min{min_cluster_size}-{run_date}.pdf')
+    report_path = op.join(out, f'cluster_permutation_report-cluster_mass-grad-FDR-global-min{min_cluster_size}-{run_date}.pdf')
     if op.exists(report_path):
         raise FileExistsError(report_path)
     substrs = ['Thal', 'Caud', 'Puta', 'Pall', 'Hipp', 'Amyg', 'Accu']
@@ -639,17 +657,60 @@ def cluster_permutation(n_permutations=10000, min_cluster_size=1,
     if adjacency_only:
         return
     records = []
+    joint = {}
+    cluster_tables = []
     with PdfPages(report_path) as report:
         combinations = list(product(substrs, bands, ch_types))
         for i, (substr, band, ch_type) in enumerate(combinations, 1):
             print(f'[{i}/{len(combinations)}] Running {substr}-{band}-{ch_type}', flush=True)
             results = run_cluster_test_from_raw_corr(paths, substr, band, ch_type,
                                            report=report, run_date=run_date,
-                                           n_permutations=n_permutations, min_cluster_size=min_cluster_size)
+                                           n_permutations=n_permutations, min_cluster_size=min_cluster_size, joint=joint)
+            cluster_tables.append(results.assign(ch_type=ch_type))
             records.append(dict(structure=substr, band=band, ch_type=ch_type,
                                 relationship_p=float(results['cluster_p_value'].min()) if not results.empty else 1.0,
                                 n_clusters=len(results),
                                 n_significant_clusters=int(results['significant'].sum())))
+        # Global maximum across all 28 relationships for each synchronized shuffle.
+        # This is a single-step max-statistic test of the joint exchangeable null.
+        # Strong FWER control under partial alternatives additionally requires
+        # suitable joint-null invariance (e.g. subset pivotality).
+        global_null = joint['maxima']
+        sorted_null = np.sort(global_null)
+        def global_p(mass):
+            return (1 + n_permutations - np.searchsorted(
+                sorted_null, abs(mass), side='left')) / (n_permutations + 1)
+        all_clusters = pd.concat(cluster_tables, ignore_index=True)
+        all_clusters['p_global_perm'] = all_clusters['cluster_mass'].map(global_p)
+        all_clusters['significant_global'] = all_clusters['p_global_perm'] <= .05
+        for record, clusters in zip(records, cluster_tables):
+            record['p_global_perm'] = (global_p(clusters['cluster_mass'].abs().max())
+                                       if not clusters.empty else 1.0)
+            record['significant_global'] = record['p_global_perm'] <= .05
+            record['n_subjects'] = len(joint['ids'])
+        if not all_clusters.empty:
+            all_clusters.to_csv(op.join(out, f'grad_global_clusters-min{min_cluster_size}-{run_date}.csv'),
+                                index=False, mode='x')
+        pd.DataFrame({'permutation': np.arange(1, n_permutations + 1),
+                      'maximum_absolute_cluster_mass': global_null}).to_csv(
+            op.join(out, f'grad_global_null-min{min_cluster_size}-{run_date}.csv'),
+            index=False, mode='x')
+        fig, ax = plt.subplots(figsize=(11.7, 8.3))
+        try:
+            ax.hist(global_null, bins=40, color='lightgray', edgecolor='gray')
+            ax.axvline(np.quantile(global_null, .95), color='black', linestyle='--',
+                       label='95th percentile (illustrative)')
+            for row in all_clusters.loc[all_clusters['significant'].astype(bool)].itertuples():
+                ax.axvline(abs(row.cluster_mass), color='green' if row.significant_global else 'gray',
+                           alpha=.8, label=f'{row.structure}-{row.band} {row.cluster}: p={row.p_global_perm:.4g}')
+            ax.set(title='Global permutation null: 28 gradiometer relationships',
+                   xlabel='Maximum absolute cluster mass across all relationships',
+                   ylabel='Permutations')
+            ax.legend(fontsize=8)
+            fig.tight_layout()
+            report.savefig(fig)
+        finally:
+            plt.close(fig)
         summarise_grad_fdr(records, out, run_date, min_cluster_size, n_permutations, report)
     print(f'Report saved: {report_path}')
 
