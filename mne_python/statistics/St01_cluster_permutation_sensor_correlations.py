@@ -269,41 +269,76 @@ def find_custom_adjacency(info, ch_type, plot_all=False):
 
     return adjacency, names
 
-def inspect_adjacency(adjacency, sensors, eligible, out_dir, stem):
-    """Export the exact eligible sensor graph used for clustering, without modifying it."""
+def inspect_adjacency(paths, adjacency, sensors, eligible, out_dir, ch_type):
+    """Draw the actual eligible clustering graph on a projected MEG head."""
     indices = np.flatnonzero(eligible)
     names = [sensors[i] for i in indices]
     if not names:
-        raise ValueError("No eligible sensors for adjacency inspection")
+        raise ValueError("No eligible sensors")
     graph = adjacency[indices][:, indices].copy().tocsr()
     graph.setdiag(0)
     graph.eliminate_zeros()
     binary = graph.toarray() != 0
+    # Clustering uses directed=False, so draw the undirected union of edges.
+    binary = binary | binary.T
+    pos = get_topomap_positions(paths, names)
     counts = binary.sum(axis=1)
-    components, labels = connected_components(graph, directed=False)
-    print(f"Adjacency {stem}: {len(names)} eligible sensors; "
-          f"neighbours min={counts.min()}, max={counts.max()}, mean={counts.mean():.2f}; "
-          f"connected components={components}; symmetric={np.array_equal(binary, binary.T)}")
-    rows = []
-    for i, name in enumerate(names):
-        neighbours = [names[j] for j in np.flatnonzero(binary[i])]
-        print(f"  {name}: {len(neighbours)} neighbours -> {neighbours}")
-        rows.append(dict(sensor=name, n_neighbours=len(neighbours),
-                         neighbours=';'.join(neighbours), component=int(labels[i])))
+    components, _ = connected_components(graph, directed=False)
+    print(f"{ch_type}: {len(names)} eligible sensors, "
+          f"{np.triu(binary, 1).sum()} edges, {components} components; "
+          f"neighbours min={counts.min()}, max={counts.max()}, mean={counts.mean():.2f}")
     os.makedirs(out_dir, exist_ok=True)
-    pd.DataFrame(rows).to_csv(op.join(out_dir, f'{stem}_neighbours.csv'), index=False)
-    pd.DataFrame(binary.astype(int), index=names, columns=names).to_csv(
-        op.join(out_dir, f'{stem}_matrix.csv'), index_label='sensor')
-    fig, ax = plt.subplots(figsize=(12, 12))
+    fig, ax = plt.subplots(figsize=(7, 7))
     try:
-        ax.imshow(binary, cmap='Greys', interpolation='nearest', vmin=0, vmax=1)
-        ax.set_xticks(np.arange(len(names)), labels=names, rotation=90, fontsize=7)
-        ax.set_yticks(np.arange(len(names)), labels=names, fontsize=7)
-        ax.set_title(f'{stem}: eligible sensor adjacency (diagonal removed)')
+        # Use MNE's head outline in the same coordinate system as the data.
+        mne.viz.plot_topomap(np.zeros(len(names)), pos, axes=ax, show=False,
+                             sensors=False, contours=0, cmap='Greys',
+                             vlim=(0, 1), image_interp='nearest',
+                             extrapolate='head', sphere=(0, 0, 0, .095))
+        for i, j in zip(*np.where(np.triu(binary, 1))):
+            ax.plot(pos[[i, j], 0], pos[[i, j], 1],
+                    color='#555555', lw=.8, alpha=.8, zorder=4)
+        ax.scatter(pos[:, 0], pos[:, 1], s=22, color='#2166ac',
+                   edgecolors='white', linewidths=.4, zorder=5)
+        ax.set_title(f"{ch_type.upper()} | {len(names)} eligible sensors | "
+                     f"{np.triu(binary, 1).sum()} connections")
         fig.tight_layout()
-        fig.savefig(op.join(out_dir, f'{stem}_matrix.png'), dpi=300)
+        for ext in ('png', 'svg', 'tiff'):
+            fig.savefig(op.join(out_dir, f'{ch_type}_adjacency_connections.{ext}'),
+                        dpi=300, bbox_inches='tight')
     finally:
         plt.close(fig)
+
+
+def plot_adjacency_once(paths, out_dir):
+    """Use the same graph construction as inference, once per sensor type.
+
+    Check that all structure/band CSVs have the same sensor set before
+    representing them by a single graph per sensor type.
+    """
+    for ch_type, suffix in (('mag', '1'), ('grad', '2')):
+        sensors = None
+        for substr, band in product(
+                ['Thal', 'Caud', 'Puta', 'Pall', 'Hipp', 'Amyg', 'Accu'],
+                ['Delta', 'Theta', 'Alpha', 'Beta']):
+            corr = pd.read_csv(op.join(paths['all_correlation_dir'],
+                f'{substr}_allpairs_{band}_spearmanr.csv'), usecols=['sensor_pair'])
+            names = corr.loc[corr['sensor_pair'].str.endswith(suffix),
+                             'sensor_pair'].str.split('_').str[-1].tolist()
+            if not names or len(set(names)) != len(names):
+                raise ValueError(f'Empty or duplicate sensors: {substr}-{band}-{ch_type}')
+            if sensors is None:
+                sensors = names
+            elif set(names) != set(sensors):
+                raise ValueError(f'Sensor sets differ for {substr}-{band}-{ch_type}; '
+                                 'one graph cannot represent all combinations.')
+        _, info, *_ = read_raw_info(paths, ch_type)
+        adjacency, names = find_custom_adjacency(info, ch_type)
+        order = [names.index(ch) for ch in sensors]
+        adjacency = adjacency[order][:, order].tocsr()
+        central = {f'MEG{site}{suffix}' for site in ('081', '101', '212')}
+        eligible = np.array([ch not in central for ch in sensors])
+        inspect_adjacency(paths, adjacency, sensors, eligible, out_dir, ch_type)
 
 
 def find_signed_clusters(t, adjacency, eligible, threshold):
@@ -344,8 +379,7 @@ def resolve_t_power(method, t_power):
 
 def run_cluster_test_from_raw_corr(paths, substr, band, ch_type,
                                    n_permutations=10000, report=None,
-                                   run_date=None, alpha=0.05, method='cluster_mass', t_power=None,
-                                   inspect=False, adjacency_only=False):
+                                   run_date=None, alpha=0.05, method='cluster_mass', t_power=None):
     """Two-sided permutation test using the maximum absolute cluster statistic."""
     t_power = resolve_t_power(method, t_power)
     statistic_label = f"Generalised cluster statistic (q={t_power:g})" if method == "generalised" else "Cluster mass (q=1)"
@@ -391,13 +425,6 @@ def run_cluster_test_from_raw_corr(paths, substr, band, ch_type,
     adjacency = adjacency[order][:, order].tocsr()
     central = {f'MEG{site}{suffix}' for site in ('081', '101', '212')}
     eligible = np.array([ch not in central for ch in sensors])
-    if inspect or adjacency_only:
-        diagnostic_dir = op.join(paths['cluster_perm_signif_sensors'],
-                                 f'adjacency_diagnostics-{run_date}')
-        inspect_adjacency(adjacency, sensors, eligible, diagnostic_dir,
-                          f'{substr}_{band}_{ch_type}')
-    if adjacency_only:
-        return
     threshold = stats.t.ppf(1 - alpha / 2, n - 2)
     clusters = find_signed_clusters(t_obs, adjacency, eligible, threshold)
     rng = np.random.RandomState(42)
@@ -498,12 +525,11 @@ def cluster_permutation(method='cluster_mass', n_permutations=10000, t_power=Non
     substrs = ['Thal', 'Caud', 'Puta', 'Pall', 'Hipp', 'Amyg', 'Accu']
     bands = ['Delta', 'Theta', 'Alpha', 'Beta']
     ch_types = ['grad', 'mag']
+    if inspect or adjacency_only:
+        diagnostic_dir = op.join(out, f'adjacency_diagnostics-{run_date}')
+        plot_adjacency_once(paths, diagnostic_dir)
+        print(f'Adjacency plots saved: {diagnostic_dir}')
     if adjacency_only:
-        for substr, band, ch_type in product(substrs, bands, ch_types):
-            run_cluster_test_from_raw_corr(paths, substr, band, ch_type,
-                run_date=run_date, method=method, t_power=t_power,
-                n_permutations=n_permutations, adjacency_only=True)
-        print(f"Adjacency diagnostics saved: {op.join(out, f'adjacency_diagnostics-{run_date}')}")
         return
     with PdfPages(report_path) as report:
         combinations = list(product(substrs, bands, ch_types))
@@ -511,8 +537,7 @@ def cluster_permutation(method='cluster_mass', n_permutations=10000, t_power=Non
             print(f'[{i}/{len(combinations)}] Running {substr}-{band}-{ch_type}', flush=True)
             run_cluster_test_from_raw_corr(paths, substr, band, ch_type,
                                            report=report, run_date=run_date,
-                                           method=method, n_permutations=n_permutations, t_power=t_power,
-                                           inspect=inspect)
+                                           method=method, n_permutations=n_permutations, t_power=t_power)
     print(f'Report saved: {report_path}')
 
 
@@ -524,9 +549,9 @@ if __name__ == "__main__":
     parser.add_argument("--t-power", type=float, default=None,
                         help="Cluster exponent: default 1 for mass, 0.5 for generalised")
     parser.add_argument('--inspect-adjacency', action='store_true',
-                        help='Export adjacency diagnostics alongside permutation results')
-    parser.add_argument('--adjacency-only', action='store_true',
-                        help='Inspect adjacency without running permutations or creating a report')
+                        help='Save two sensor connection plots alongside permutation results')
+    parser.add_argument('--adjacency-only', '--adjacenct-only', action='store_true',
+                        help='Save magnetometer and gradiometer connection plots without permutations')
     args = parser.parse_args()
     cluster_permutation(method=args.method, n_permutations=args.n_permutations, t_power=args.t_power,
                         inspect=args.inspect_adjacency, adjacency_only=args.adjacency_only)
