@@ -408,36 +408,10 @@ def find_signed_clusters(t, adjacency, eligible, threshold):
     return clusters
 
 
-def signed_cluster_statistic(t, indices, t_power=1.0):
-    """Signed sum of absolute t raised to t_power; clusters are sign-homogeneous.
-
-    q=0 counts sensors, q=1 preserves conventional signed cluster mass.
-    """
-    values = t[indices]
-    if t_power == 1.0:
-        return values.sum()
-    return np.sign(values[0]) * np.sum(np.abs(values) ** t_power)
-
-
-def resolve_t_power(method, t_power):
-    """Validate the selected statistic; conventional mass always uses q=1."""
-    if method not in ('cluster_mass', 'generalised'):
-        raise ValueError('Unknown inference method')
-    if t_power is None:
-        return 1.0 if method == 'cluster_mass' else 0.5
-    if not np.isfinite(t_power) or t_power < 0:
-        raise ValueError('t_power must be finite and non-negative')
-    if method == 'cluster_mass' and t_power != 1.0:
-        raise ValueError('Use --method generalised to change t_power')
-    return float(t_power)
-
-
 def run_cluster_test_from_raw_corr(paths, substr, band, ch_type,
                                    n_permutations=10000, report=None,
-                                   run_date=None, alpha=0.05, method='cluster_mass', t_power=None):
-    """Two-sided permutation test using the maximum absolute cluster statistic."""
-    t_power = resolve_t_power(method, t_power)
-    statistic_label = f"Generalised cluster statistic (q={t_power:g})" if method == "generalised" else "Cluster mass (q=1)"
+                                   run_date=None, alpha=0.05):
+    """Two-sided permutation test using maximum absolute conventional cluster mass."""
     if ch_type not in ('mag', 'grad') or n_permutations < 1 or not 0 < alpha < 1:
         raise ValueError("Invalid sensor type, permutation count or alpha")
     run_date = run_date or datetime.now().strftime('%d%m%Y-%H%M%S')
@@ -495,14 +469,13 @@ def run_cluster_test_from_raw_corr(paths, substr, band, ch_type,
     for i in range(n_permutations):
         t_null = compute_t(rng.permutation(yr))
         shuffled = find_signed_clusters(t_null, adjacency, eligible, threshold)
-        null[i] = max((abs(signed_cluster_statistic(t_null, c, t_power)) for c in shuffled), default=0.)
+        null[i] = max((abs(t_null[c].sum()) for c in shuffled), default=0.)
     rows = []
     mask = np.zeros(len(sensors), dtype=bool)
     initial = eligible & (np.abs(t_obs) > threshold)
     for k, indices in enumerate(clusters):
         mass = t_obs[indices].sum()
-        statistic = signed_cluster_statistic(t_obs, indices, t_power)
-        p = (1 + np.count_nonzero(null >= abs(statistic))) / (n_permutations + 1)
+        p = (1 + np.count_nonzero(null >= abs(mass))) / (n_permutations + 1)
         significant = p <= alpha
         if significant:
             mask[indices] = True
@@ -510,18 +483,16 @@ def run_cluster_test_from_raw_corr(paths, substr, band, ch_type,
                          sensors=';'.join(map(str, indices)),
                          sensor_names=';'.join(sensors[j] for j in indices),
                          cluster_p_value=p, cluster_mass=mass,
-                         cluster_statistic=statistic, t_power=t_power, method=method,
+                         method='cluster_mass',
                          direction='positive' if mass > 0 else 'negative',
                          significant=significant, n_subjects=n))
     columns = ['band', 'structure', 'cluster', 'sensors', 'sensor_names',
                'cluster_p_value', 'cluster_mass', 'significant', 'n_subjects',
-               'cluster_statistic', 't_power', 'method', 'direction']
+               'method', 'direction']
     results = pd.DataFrame(rows, columns=columns)
     out = paths['cluster_perm_signif_sensors']
     os.makedirs(out, exist_ok=True)
     stem = f'{substr}_{band}_{ch_type}'
-    if method == 'generalised':
-        stem += f'_generalised_q{t_power:g}'
     # Export CSVs only for relationships with at least one corrected significant cluster.
     significant_results = results.loc[results['significant'].astype(bool)]
     if not significant_results.empty:
@@ -534,7 +505,7 @@ def run_cluster_test_from_raw_corr(paths, substr, band, ch_type,
         print(f'{stem}: no significant clusters; skipping CSV exports.')
     pos = get_topomap_positions(paths, sensors)
     fig, axes = plt.subplots(2, 2, figsize=(11.7, 8.3))
-    fig.suptitle(f'{substr} | {band} | {ch_type}   —   {statistic_label} | N={n}, permutations={n_permutations}')
+    fig.suptitle(f'{substr} | {band} | {ch_type}   —   Cluster mass | N={n}, permutations={n_permutations}')
     vmax = max(np.max(np.abs(t_obs)), 1e-9)
     for ax, marks, title in zip(axes[0], (initial, mask),
                                ('Before correction', 'After correction')):
@@ -552,10 +523,10 @@ def run_cluster_test_from_raw_corr(paths, substr, band, ch_type,
     ax.axvline(np.quantile(null, 1-alpha), color='black', linestyle='--',
                label='95% quantile' if alpha == .05 else 'Null quantile')
     for row in rows:
-        ax.axvline(abs(row['cluster_statistic']), color='green' if row['significant']
+        ax.axvline(abs(row['cluster_mass']), color='green' if row['significant']
                    else 'gray', alpha=.8)
     ax.legend(fontsize=8)
-    ax.set(xlabel=f'Maximum absolute cluster statistic (q={t_power:g})', ylabel='Permutations',
+    ax.set(xlabel='Maximum absolute cluster mass', ylabel='Permutations',
            title='Two-sided permutation null')
     ax = axes[1, 1]
     ax.axis('off')
@@ -563,8 +534,8 @@ def run_cluster_test_from_raw_corr(paths, substr, band, ch_type,
              f"Sensor threshold: ±{threshold:.3f} (df={n-2})",
              f"Cluster alpha: {alpha:g} | Tested sensors: {eligible.sum()}",
              f"Significant clusters: {int(mask.any()) if not rows else sum(r['significant'] for r in rows)}",
-             "Cluster     Signed statistic  Corrected p"]
-    lines += [f"{r['cluster']:12s} {r['cluster_statistic']:9.2f}     {r['cluster_p_value']:.4f}"
+             "Cluster     Signed mass  Corrected p"]
+    lines += [f"{r['cluster']:12s} {r['cluster_mass']:9.2f}     {r['cluster_p_value']:.4f}"
               + (" *" if r['significant'] else "") for r in rows[:14]]
     if len(rows) > 14:
         lines.append("Remaining clusters: see all-clusters CSV.")
@@ -580,16 +551,14 @@ def run_cluster_test_from_raw_corr(paths, substr, band, ch_type,
     return results
 
 
-def cluster_permutation(method='cluster_mass', n_permutations=10000, t_power=None,
+def cluster_permutation(n_permutations=10000,
                         inspect=False, adjacency_only=False):
     """Run all combinations and save a single multipage PDF report."""
-    t_power = resolve_t_power(method, t_power)
-    report_method = method if method == "cluster_mass" else f"{method}_q{t_power:g}"
     paths = setup_paths('mac')
     out = paths['cluster_perm_signif_sensors']
     os.makedirs(out, exist_ok=True)
     run_date = datetime.now().strftime('%d%m%Y-%H%M%S')
-    report_path = op.join(out, f'cluster_permutation_report-{report_method}-{run_date}.pdf')
+    report_path = op.join(out, f'cluster_permutation_report-cluster_mass-{run_date}.pdf')
     if op.exists(report_path):
         raise FileExistsError(report_path)
     substrs = ['Thal', 'Caud', 'Puta', 'Pall', 'Hipp', 'Amyg', 'Accu']
@@ -607,21 +576,18 @@ def cluster_permutation(method='cluster_mass', n_permutations=10000, t_power=Non
             print(f'[{i}/{len(combinations)}] Running {substr}-{band}-{ch_type}', flush=True)
             run_cluster_test_from_raw_corr(paths, substr, band, ch_type,
                                            report=report, run_date=run_date,
-                                           method=method, n_permutations=n_permutations, t_power=t_power)
+                                           n_permutations=n_permutations)
     print(f'Report saved: {report_path}')
 
 
 if __name__ == "__main__":
     import argparse
     parser = argparse.ArgumentParser(description="Two-sided MEG permutation inference")
-    parser.add_argument("--method", choices=["cluster_mass", "generalised"], default="cluster_mass")
     parser.add_argument("--n-permutations", type=int, default=10000)
-    parser.add_argument("--t-power", type=float, default=None,
-                        help="Cluster exponent: default 1 for mass, 0.5 for generalised")
     parser.add_argument('--inspect-adjacency', action='store_true',
                         help='Save magnetometer and three-panel grad adjacency comparison alongside results')
     parser.add_argument('--adjacency-only', '--adjacenct-only', action='store_true',
                         help='Compare three grad adjacency definitions and plot mags without permutations')
     args = parser.parse_args()
-    cluster_permutation(method=args.method, n_permutations=args.n_permutations, t_power=args.t_power,
+    cluster_permutation(n_permutations=args.n_permutations,
                         inspect=args.inspect_adjacency, adjacency_only=args.adjacency_only)
