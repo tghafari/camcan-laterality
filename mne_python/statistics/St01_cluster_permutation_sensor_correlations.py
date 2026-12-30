@@ -269,13 +269,22 @@ def find_custom_adjacency(info, ch_type, plot_all=False):
 
     return adjacency, names
 
+def magnetometer_site_adjacency(info, sensors):
+    """Map magnetometer template edges onto combined planar sensor sites.
+
+    Rows and columns follow the supplied combined gradiometer order exactly.
+    Only spatial connectivity is borrowed; no magnetometer data are used.
+    """
+    mag_adj, mag_names = find_ch_adjacency(info, ch_type='mag')
+    mag_order = [mag_names.index(ch[:-1] + '1') for ch in sensors]
+    return sparse.csr_matrix(mag_adj)[mag_order][:, mag_order].tocsr()
+
+
 def alternative_grad_adjacencies(paths, sensors):
     """Return two site-level alternatives, aligned to combined grad names."""
     raw = mne.io.read_raw_fif(paths['sample_meg_file'], preload=False, verbose=False)
     try:
-        mag_adj, mag_names = find_ch_adjacency(raw.info, ch_type='mag')
-        mag_order = [mag_names.index(ch[:-1] + '1') for ch in sensors]
-        mapped = sparse.csr_matrix(mag_adj)[mag_order][:, mag_order]
+        mapped = magnetometer_site_adjacency(raw.info, sensors)
         grad_adj, grad_names = find_ch_adjacency(raw.info, ch_type='grad')
         # Each combined site represents both orthogonal planar channels.
         # A site edge exists if any of the four channel pairs is adjacent.
@@ -375,7 +384,7 @@ def plot_adjacency_once(paths, out_dir):
             fig, axes = plt.subplots(1, 3, figsize=(18, 6))
             try:
                 for ax, graph, label in zip(axes, (adjacency, mapped, collapsed),
-                        ('grad_original', 'grad_magnetometer', 'grad_collapsed')):
+                        ('grad_original', 'grad_magnetometer (used)', 'grad_collapsed')):
                     inspect_adjacency(paths, graph, sensors, eligible, out_dir,
                                       label, ax=ax, pos=pos)
                 fig.suptitle('Combined gradiometer adjacency comparison', fontsize=16)
@@ -465,10 +474,18 @@ def run_cluster_test_from_raw_corr(paths, substr, band, ch_type,
         r = np.clip((ranks @ xr) / denom, -1 + 1e-15, 1 - 1e-15)
         return r_to_t(r, n)
     t_obs = compute_t(yr)
-    _, info, *_ = read_raw_info(paths, ch_type)
-    adjacency, names = find_custom_adjacency(info, ch_type)
-    order = [names.index(ch) for ch in sensors]
-    adjacency = adjacency[order][:, order].tocsr()
+    if ch_type == 'grad':
+        raw_full = mne.io.read_raw_fif(paths['sample_meg_file'],
+                                       preload=False, verbose=False)
+        try:
+            adjacency = magnetometer_site_adjacency(raw_full.info, sensors)
+        finally:
+            raw_full.close()
+    else:
+        _, info, *_ = read_raw_info(paths, ch_type)
+        adjacency, names = find_custom_adjacency(info, ch_type)
+        order = [names.index(ch) for ch in sensors]
+        adjacency = adjacency[order][:, order].tocsr()
     central = {f'MEG{site}{suffix}' for site in ('081', '101', '212')}
     eligible = np.array([ch not in central for ch in sensors])
     threshold = stats.t.ppf(1 - alpha / 2, n - 2)
@@ -536,7 +553,8 @@ def run_cluster_test_from_raw_corr(paths, substr, band, ch_type,
            title='Two-sided permutation null')
     ax = axes[1, 1]
     ax.axis('off')
-    lines = [f"Sensor threshold: ±{threshold:.3f} (df={n-2})",
+    lines = ["Adjacency: magnetometer site template" if ch_type == "grad" else "Adjacency: original magnetometer",
+             f"Sensor threshold: ±{threshold:.3f} (df={n-2})",
              f"Cluster alpha: {alpha:g} | Tested sensors: {eligible.sum()}",
              f"Significant clusters: {int(mask.any()) if not rows else sum(r['significant'] for r in rows)}",
              "Cluster     Signed statistic  Corrected p"]
