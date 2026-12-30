@@ -542,11 +542,12 @@ def run_cluster_test_from_raw_corr(paths, substr, band, ch_type,
              f"Sensor threshold: ±{threshold:.3f} (df={n-2})",
              f"Cluster alpha: {alpha:g} | Tested sensors: {eligible.sum()}",
              f"Significant clusters: {int(mask.any()) if not rows else sum(r['significant'] for r in rows)}",
-             "Cluster     Signed mass  Corrected p"]
+             "Cluster     Signed mass  Corrected p",
+             "(Within relationship; see final FDR summary)"]
     lines += [f"{r['cluster']:12s} {r['cluster_mass']:9.2f}     {r['cluster_p_value']:.4f}"
               + (" *" if r['significant'] else "") for r in rows[:14]]
     if len(rows) > 14:
-        lines.append("Remaining clusters: see all-clusters CSV.")
+        lines.append("Additional clusters omitted from this page.")
     if not rows:
         lines.append("No clusters meeting threshold and minimum size.")
     ax.text(0, 1, '\n'.join(lines), va='top', fontsize=9, family='monospace')
@@ -559,34 +560,97 @@ def run_cluster_test_from_raw_corr(paths, substr, band, ch_type,
     return results
 
 
+def summarise_grad_fdr(records, out, run_date, min_cluster_size, n_permutations, report):
+    """Apply BH FDR to the complete family of 28 gradiometer relationships.
+
+    Each relationship contributes the smallest cluster-corrected p-value,
+    equivalent to testing its maximum observed absolute cluster mass against
+    its own permutation maxima. No eligible observed clusters implies p=1.
+    BH controls relationship-level FDR under independence or suitable positive
+    dependence; it does not confer FDR significance on individual clusters.
+    """
+    summary = pd.DataFrame(records)
+    if len(summary) != 28 or summary[['structure', 'band']].duplicated().any():
+        raise ValueError('FDR requires all 28 distinct gradiometer relationships')
+    p = summary['relationship_p'].to_numpy(dtype=float)
+    if not np.isfinite(p).all() or np.any((p < 0) | (p > 1)):
+        raise ValueError('Invalid relationship p-values')
+    # Benjamini-Hochberg step-up adjusted p-values; no extra dependency.
+    order = np.argsort(p)
+    adjusted_sorted = np.minimum.accumulate(
+        (p[order] * len(p) / np.arange(1, len(p) + 1))[::-1])[::-1]
+    adjusted = np.empty_like(p)
+    adjusted[order] = np.clip(adjusted_sorted, 0, 1)
+    summary['p_fdr_bh'] = adjusted
+    summary['significant_fdr'] = adjusted <= .05
+    summary['min_cluster_size'] = min_cluster_size
+    summary['n_permutations'] = n_permutations
+    summary = summary.sort_values('relationship_p', kind='stable')
+    filename = op.join(out, f'grad_relationships_FDR_BH-min{min_cluster_size}-{run_date}.csv')
+    summary.to_csv(filename, index=False, mode='x')
+    fig, ax = plt.subplots(figsize=(11.7, 8.3))
+    try:
+        ax.axis('off')
+        fig.suptitle('Gradiometer relationships: Benjamini-Hochberg FDR (28 tests)', fontsize=15)
+        ax.set_title(f'7 structures × 4 bands | {n_permutations:,} permutations | minimum {min_cluster_size} sensors', fontsize=10)
+        cells = [[r.structure, r.band, f'{r.relationship_p:.6f}',
+                  f'{r.p_fdr_bh:.6f}', 'Yes' if r.significant_fdr else 'No']
+                 for r in summary.itertuples()]
+        table = ax.table(cellText=cells, colLabels=['Structure', 'Band', 'Cluster-corrected p',
+                         'BH-adjusted p', 'FDR significant'], cellLoc='center',
+                         bbox=[0, .09, 1, .86])
+        table.auto_set_font_size(False)
+        table.set_fontsize(9)
+        for i, significant in enumerate(summary['significant_fdr'], 1):
+            if significant:
+                for j in range(5):
+                    table[i, j].set_facecolor('#e0eee0')
+        ax.text(0, .045, 'Relationship-level inference only; individual cluster pages show within-relationship correction.',
+                transform=ax.transAxes, fontsize=9)
+        ax.text(0, .015, 'BH assumes independence or suitable positive dependence. No observed clusters: p = 1.',
+                transform=ax.transAxes, fontsize=9)
+        report.savefig(fig)
+    finally:
+        plt.close(fig)
+    print(f'FDR summary: {filename}; {summary["significant_fdr"].sum()}/28 significant')
+    return summary
+
+
 def cluster_permutation(n_permutations=10000, min_cluster_size=1,
                         inspect=False, adjacency_only=False):
-    """Run all combinations and save a single multipage PDF report."""
+    """Run 28 gradiometer tests and append relationship-level BH FDR to the PDF."""
     if not isinstance(min_cluster_size, (int, np.integer)) or min_cluster_size < 1:
         raise ValueError('min_cluster_size must be a positive integer')
     paths = setup_paths('mac')
     out = paths['cluster_perm_signif_sensors']
     os.makedirs(out, exist_ok=True)
     run_date = datetime.now().strftime('%d%m%Y-%H%M%S')
-    report_path = op.join(out, f'cluster_permutation_report-cluster_mass-min{min_cluster_size}-{run_date}.pdf')
+    report_path = op.join(out, f'cluster_permutation_report-cluster_mass-grad-FDR-min{min_cluster_size}-{run_date}.pdf')
     if op.exists(report_path):
         raise FileExistsError(report_path)
     substrs = ['Thal', 'Caud', 'Puta', 'Pall', 'Hipp', 'Amyg', 'Accu']
     bands = ['Delta', 'Theta', 'Alpha', 'Beta']
-    ch_types = ['grad', 'mag']
+    # Manuscript family: combined gradiometers only (7 structures × 4 bands).
+    ch_types = ['grad']
     if inspect or adjacency_only:
         diagnostic_dir = op.join(out, f'adjacency_diagnostics-{run_date}')
         plot_adjacency_once(paths, diagnostic_dir)
         print(f'Adjacency plots saved: {diagnostic_dir}')
     if adjacency_only:
         return
+    records = []
     with PdfPages(report_path) as report:
         combinations = list(product(substrs, bands, ch_types))
         for i, (substr, band, ch_type) in enumerate(combinations, 1):
             print(f'[{i}/{len(combinations)}] Running {substr}-{band}-{ch_type}', flush=True)
-            run_cluster_test_from_raw_corr(paths, substr, band, ch_type,
+            results = run_cluster_test_from_raw_corr(paths, substr, band, ch_type,
                                            report=report, run_date=run_date,
                                            n_permutations=n_permutations, min_cluster_size=min_cluster_size)
+            records.append(dict(structure=substr, band=band, ch_type=ch_type,
+                                relationship_p=float(results['cluster_p_value'].min()) if not results.empty else 1.0,
+                                n_clusters=len(results),
+                                n_significant_clusters=int(results['significant'].sum())))
+        summarise_grad_fdr(records, out, run_date, min_cluster_size, n_permutations, report)
     print(f'Report saved: {report_path}')
 
 
