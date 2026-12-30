@@ -396,21 +396,26 @@ def plot_adjacency_once(paths, out_dir):
                 plt.close(fig)
 
 
-def find_signed_clusters(t, adjacency, eligible, threshold):
-    """Find connected components separately for positive and negative t values."""
+def find_signed_clusters(t, adjacency, eligible, threshold, min_cluster_size=1):
+    """Keep same-sign connected components with at least min_cluster_size sensors."""
+    if not isinstance(min_cluster_size, (int, np.integer)) or min_cluster_size < 1:
+        raise ValueError("min_cluster_size must be a positive integer")
     clusters = []
     for sign in (1, -1):
         indices = np.flatnonzero(eligible & (sign * t > threshold))
         if indices.size:
             n, labels = connected_components(
                 adjacency[indices][:, indices], directed=False)
-            clusters.extend(indices[labels == k] for k in range(n))
+            for k in range(n):
+                cluster = indices[labels == k]
+                if len(cluster) >= min_cluster_size:
+                    clusters.append(cluster)
     return clusters
 
 
 def run_cluster_test_from_raw_corr(paths, substr, band, ch_type,
                                    n_permutations=10000, report=None,
-                                   run_date=None, alpha=0.05):
+                                   run_date=None, alpha=0.05, min_cluster_size=1):
     """Two-sided permutation test using maximum absolute conventional cluster mass."""
     if ch_type not in ('mag', 'grad') or n_permutations < 1 or not 0 < alpha < 1:
         raise ValueError("Invalid sensor type, permutation count or alpha")
@@ -463,12 +468,12 @@ def run_cluster_test_from_raw_corr(paths, substr, band, ch_type,
     central = {f'MEG{site}{suffix}' for site in ('081', '101', '212')}
     eligible = np.array([ch not in central for ch in sensors])
     threshold = stats.t.ppf(1 - alpha / 2, n - 2)
-    clusters = find_signed_clusters(t_obs, adjacency, eligible, threshold)
+    clusters = find_signed_clusters(t_obs, adjacency, eligible, threshold, min_cluster_size)
     rng = np.random.RandomState(42)
     null = np.zeros(n_permutations)
     for i in range(n_permutations):
         t_null = compute_t(rng.permutation(yr))
-        shuffled = find_signed_clusters(t_null, adjacency, eligible, threshold)
+        shuffled = find_signed_clusters(t_null, adjacency, eligible, threshold, min_cluster_size)
         null[i] = max((abs(t_null[c].sum()) for c in shuffled), default=0.)
     rows = []
     mask = np.zeros(len(sensors), dtype=bool)
@@ -483,16 +488,18 @@ def run_cluster_test_from_raw_corr(paths, substr, band, ch_type,
                          sensors=';'.join(map(str, indices)),
                          sensor_names=';'.join(sensors[j] for j in indices),
                          cluster_p_value=p, cluster_mass=mass,
-                         method='cluster_mass',
+                         method='cluster_mass', min_cluster_size=min_cluster_size, n_sensors=len(indices),
                          direction='positive' if mass > 0 else 'negative',
                          significant=significant, n_subjects=n))
     columns = ['band', 'structure', 'cluster', 'sensors', 'sensor_names',
                'cluster_p_value', 'cluster_mass', 'significant', 'n_subjects',
-               'method', 'direction']
+               'method', 'direction', 'min_cluster_size', 'n_sensors']
     results = pd.DataFrame(rows, columns=columns)
     out = paths['cluster_perm_signif_sensors']
     os.makedirs(out, exist_ok=True)
     stem = f'{substr}_{band}_{ch_type}'
+    if min_cluster_size != 1:
+        stem += f'_min{min_cluster_size}'
     # Export CSVs only for relationships with at least one corrected significant cluster.
     significant_results = results.loc[results['significant'].astype(bool)]
     if not significant_results.empty:
@@ -530,7 +537,8 @@ def run_cluster_test_from_raw_corr(paths, substr, band, ch_type,
            title='Two-sided permutation null')
     ax = axes[1, 1]
     ax.axis('off')
-    lines = ["Adjacency: magnetometer site template" if ch_type == "grad" else "Adjacency: original magnetometer",
+    lines = [f"Minimum cluster size: {min_cluster_size} sensors",
+             "Adjacency: magnetometer site template" if ch_type == "grad" else "Adjacency: original magnetometer",
              f"Sensor threshold: ±{threshold:.3f} (df={n-2})",
              f"Cluster alpha: {alpha:g} | Tested sensors: {eligible.sum()}",
              f"Significant clusters: {int(mask.any()) if not rows else sum(r['significant'] for r in rows)}",
@@ -540,7 +548,7 @@ def run_cluster_test_from_raw_corr(paths, substr, band, ch_type,
     if len(rows) > 14:
         lines.append("Remaining clusters: see all-clusters CSV.")
     if not rows:
-        lines.append("No suprathreshold clusters.")
+        lines.append("No clusters meeting threshold and minimum size.")
     ax.text(0, 1, '\n'.join(lines), va='top', fontsize=9, family='monospace')
     fig.tight_layout(rect=(0, 0, 1, .94))
     try:
@@ -551,14 +559,16 @@ def run_cluster_test_from_raw_corr(paths, substr, band, ch_type,
     return results
 
 
-def cluster_permutation(n_permutations=10000,
+def cluster_permutation(n_permutations=10000, min_cluster_size=1,
                         inspect=False, adjacency_only=False):
     """Run all combinations and save a single multipage PDF report."""
+    if not isinstance(min_cluster_size, (int, np.integer)) or min_cluster_size < 1:
+        raise ValueError('min_cluster_size must be a positive integer')
     paths = setup_paths('mac')
     out = paths['cluster_perm_signif_sensors']
     os.makedirs(out, exist_ok=True)
     run_date = datetime.now().strftime('%d%m%Y-%H%M%S')
-    report_path = op.join(out, f'cluster_permutation_report-cluster_mass-{run_date}.pdf')
+    report_path = op.join(out, f'cluster_permutation_report-cluster_mass-min{min_cluster_size}-{run_date}.pdf')
     if op.exists(report_path):
         raise FileExistsError(report_path)
     substrs = ['Thal', 'Caud', 'Puta', 'Pall', 'Hipp', 'Amyg', 'Accu']
@@ -576,7 +586,7 @@ def cluster_permutation(n_permutations=10000,
             print(f'[{i}/{len(combinations)}] Running {substr}-{band}-{ch_type}', flush=True)
             run_cluster_test_from_raw_corr(paths, substr, band, ch_type,
                                            report=report, run_date=run_date,
-                                           n_permutations=n_permutations)
+                                           n_permutations=n_permutations, min_cluster_size=min_cluster_size)
     print(f'Report saved: {report_path}')
 
 
@@ -588,6 +598,10 @@ if __name__ == "__main__":
                         help='Save magnetometer and three-panel grad adjacency comparison alongside results')
     parser.add_argument('--adjacency-only', '--adjacenct-only', action='store_true',
                         help='Compare three grad adjacency definitions and plot mags without permutations')
+    parser.add_argument('--min-cluster-size', type=int, default=1,
+                        help='Minimum connected suprathreshold sensors per cluster (default: 1)')
     args = parser.parse_args()
-    cluster_permutation(n_permutations=args.n_permutations,
+    if args.min_cluster_size < 1:
+        parser.error('--min-cluster-size must be a positive integer')
+    cluster_permutation(n_permutations=args.n_permutations, min_cluster_size=args.min_cluster_size,
                         inspect=args.inspect_adjacency, adjacency_only=args.adjacency_only)
