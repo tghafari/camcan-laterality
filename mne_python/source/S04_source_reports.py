@@ -9,7 +9,7 @@ Examples (from repository root):
 --qc-only runs S01/S02 for the fixed ten subjects and writes only the QC PDF.
 --reports-only assembles existing results without recomputing anything.
 A full run executes S01/S02/S03 and writes both PDFs. The full group report
-is never built from correlations_pilot. Existing numerical outputs are not
+is never built from correlations_cluster_pilot. Existing numerical outputs are not
 modified by report generation. Missing figures are explicitly marked.
 Requires only the existing pipeline dependencies (including matplotlib).
 """
@@ -31,7 +31,7 @@ from S01_source_recon import setup_paths, read_subject_table, TARGETS
 
 HERE = Path(__file__).resolve().parent
 QC_PDF = "QC_10_subjects_source_reconstruction.pdf"
-GROUP_PDF = "Group_source_sensor_correlations.pdf"
+GROUP_PDF = "Group_source_sensor_correlations_cluster.pdf"
 
 
 def page(pdf, title, subtitle, panels, footer="", columns=2):
@@ -157,7 +157,7 @@ def qc_report(paths):
 
 def group_report(paths):
     out = paths["out"]
-    folder = out/"correlations"
+    folder = out/"correlations_cluster"
     expected = set(read_subject_table(paths["subjects"]).index)
     records = []
     for band, structure in TARGETS.items():
@@ -168,63 +168,87 @@ def group_report(paths):
         n = int((audit.status=="INCLUDED").sum())
         src = pd.read_csv(folder/f"{name}_source_correlations.csv")
         sens = pd.read_csv(folder/f"{name}_sensor_correlations.csv")
-        if not (src.n_subjects.eq(n).all() and sens.n_subjects.eq(n).all()):
-            raise ValueError(f"{name}: inconsistent sample size in correlation tables")
-        null = np.load(folder/f"{name}_permutation_null.npz")
-        records.append((name,band,structure,audit,n,src,sens,null["source"].copy()))
-        null.close()
+        clusters = pd.read_csv(folder/f"{name}_source_clusters.csv")
+        settings = json.loads((folder/f"{name}_cluster_settings.json").read_text())
+        if not (src.n_subjects.eq(n).all() and sens.n_subjects.eq(n).all()
+                and settings["n_subjects"]==n):
+            raise ValueError(f"{name}: inconsistent sample size")
+        with np.load(folder/f"{name}_permutation_null.npz") as null:
+            maxima = null["source"].copy()
+        if len(maxima)!=settings["permutations"]:
+            raise ValueError(f"{name}: permutation count mismatch")
+        records.append((name,band,structure,audit,n,src,sens,clusters,settings,maxima))
     target = out/GROUP_PDF
     with PdfPages(target) as pdf:
         summary = "\n".join(f"{name}: N={n}/{len(expected)}; "
-                   f"{int((src.p_fwer_two_maps<.05).sum())} corrected source vertices"
-                   for name,band,structure,audit,n,src,sens,null in records)
+                   f"{int((clusters.p_cluster_fwer<.05).sum())} significant clusters"
+                   for name,band,structure,audit,n,src,sens,clusters,settings,null in records)
         page(pdf,"Source and sensor | group correlations",
              "Full final-cohort analysis | gradiometers only",
              [("Results overview",summary),
               ("Statistical interpretation",
                "Spearman rho across matched participants.\n"
-               "Source correction: permutation maximum absolute rho across "
-               "grid points, then Bonferroni across two source maps.\n"
-               "Sensor maps are descriptive follow-ups; source and sensor "
-               "use the same participants within each target.\n"
-               "These associations were selected using the same dataset; "
-               "this is not independent confirmation.")])
-        for name,band,structure,audit,n,src,sens,null in records:
+               "Source: two-sided 3D cluster-mass permutation; face-sharing "
+               "5-mm neighbours; positive and negative clusters separate.\n"
+               "FWER controlled within each source map, not across maps.\n"
+               "Sensor maps are descriptive; no sensor permutation testing.\n"
+               "Follow-up localisation, not independent confirmation.")])
+        for name,band,structure,audit,n,src,sens,clusters,settings,null in records:
             subtitle = f"{structure} / {band} | included {n} of {len(expected)}"
             comparison = folder/f"{name}_source_vs_sensor_rho.png"
             if not comparison.is_file():
                 comparison = folder/f"{name}_source_rho.png"
             page(pdf,f"{structure} - {band} | unthresholded correlations",subtitle,
                  [("Source and sensor Spearman rho",comparison)],
-                 "Unthresholded maps are descriptive; inspect colour bars. "
-                 "If only a source map is available, consult the sensor CSV.",columns=1)
-            sig = int((src.p_fwer_two_maps<.05).sum())
-            corrected = (folder/f"{name}_source_FWER05.png" if sig else
-                         "No source grid points survived FWER < 0.05 across both maps.")
-            valid = src.rho.notna()
-            peak = src.loc[src.rho.abs().idxmax()] if valid.any() else None
+                 "Descriptive maps; sensor correlations are not permutation tested.",columns=1)
+            sig = clusters.loc[clusters.p_cluster_fwer<.05]
+            corrected = (folder/f"{name}_source_cluster_FWER05.png" if len(sig) else
+                         "No source clusters survived within-map FWER < 0.05.")
             stats = (f"Permutations: {len(null)}\n"
-                     f"Tested source vertices: {int(valid.sum())}\n"
-                     f"Tested sensor pairs: {int(sens.rho.notna().sum())}\n"
-                     f"Corrected source vertices: {sig}\n")
-            if peak is not None:
-                stats += (f"Peak |rho|: {peak.rho:.3f}\n"
-                          f"Peak corrected p: {peak.p_fwer_two_maps:.4g}\n"
-                          f"Template grid (mm): {peak.x_mm:.1f}, {peak.y_mm:.1f}, {peak.z_mm:.1f}\n")
-            excluded = audit.loc[audit.status!="INCLUDED"]
-            stats += f"Excluded: {len(excluded)} (see participant audit CSV)"
-            page(pdf,f"{structure} - {band} | corrected source results",subtitle,
-                 [("FWER-corrected source map",corrected),("Statistical summary",stats)],
-                 "Source correction is across grid points and both planned maps; "
-                 "the peak is descriptive, not an independent ROI test.")
+                     f"Cluster-forming |t| > {settings['t_threshold']:.3f}\n"
+                     f"Tested source vertices: {src.rho.notna().sum()}\n"
+                     f"Tested sensor pairs: {sens.rho.notna().sum()}\n"
+                     f"Observed clusters: {len(clusters)}\n"
+                     f"Significant clusters: {len(sig)}\n"
+                     f"Vertices in significant clusters: {sig.n_vertices.sum()}\n"
+                     f"Excluded: {len(audit)-n} (see audit CSV)")
+            page(pdf,f"{structure} - {band} | cluster-corrected results",subtitle,
+                 [("Source map masked by significant clusters",corrected),
+                  ("Statistical summary",stats)],
+                 "Inference is at cluster level; individual vertices are not "
+                 "independently significant. No correction across the two maps.")
+            if len(sig):
+                # Keep cluster listings legible; at most 12 clusters per page.
+                for start in range(0,len(sig),12):
+                    rows = sig.sort_values("p_cluster_fwer").iloc[start:start+12]
+                    fig, ax = plt.subplots(figsize=(11.69,8.27))
+                    ax.axis("off")
+                    values = [[str(int(c.cluster_id)),c.sign,str(int(c.n_vertices)),
+                               f"{c.cluster_mass:.2f}",f"{c.p_cluster_fwer:.4g}",
+                               f"{c.peak_rho:.3f}",
+                               f"{c.peak_x_mm:.1f}, {c.peak_y_mm:.1f}, {c.peak_z_mm:.1f}"]
+                              for c in rows.itertuples()]
+                    table = ax.table(cellText=values,
+                        colLabels=["ID","Sign","Vertices","Mass","Cluster p","Peak rho","Peak xyz (mm)"],
+                        loc="center",cellLoc="center",colWidths=[.07,.12,.11,.12,.12,.12,.25])
+                    table.auto_set_font_size(False)
+                    table.set_fontsize(10)
+                    table.scale(1,1.7)
+                    fig.text(.045,.95,f"{structure} - {band} | significant clusters",
+                             fontsize=17,weight="bold",va="top")
+                    fig.text(.045,.895,subtitle,fontsize=10,va="top")
+                    fig.text(.955,.035,str(pdf.get_pagecount()+1),ha="right",fontsize=9)
+                    pdf.savefig(fig)
+                    plt.close(fig)
             fig, ax = plt.subplots(figsize=(11.69,8.27))
             fig.subplots_adjust(left=.12,right=.92,top=.80,bottom=.16)
             ax.hist(null,bins=35,color="#66788a",edgecolor="white")
-            if peak is not None:
-                ax.axvline(abs(peak.rho),color="#a33333",lw=2,label="Observed maximum |rho|")
-            ax.axvline(np.quantile(null,.975),color="#333333",ls="--",
-                       label="97.5th percentile (two-map correction)")
-            ax.set(xlabel="Maximum absolute Spearman rho per permutation",ylabel="Count")
+            if len(clusters):
+                ax.axvline(clusters.cluster_mass.max(),color="#a33333",lw=2,
+                           label="Largest observed cluster mass")
+            ax.axvline(np.quantile(null,.95),color="#333333",ls="--",
+                       label="95th percentile (illustrative)")
+            ax.set(xlabel="Maximum cluster mass per permutation (both signs)",ylabel="Count")
             ax.legend()
             fig.text(.045,.95,f"{structure} - {band} | permutation null",
                      fontsize=17,weight="bold",va="top")
@@ -255,7 +279,7 @@ def main():
     p.add_argument("--reports-only",action="store_true")
     p.add_argument("--resume",action="store_true")
     p.add_argument("--jobs",type=int,default=1)
-    p.add_argument("--permutations",type=int,default=5000)
+    p.add_argument("--permutations",type=int,default=10000)
     a = p.parse_args()
     if a.jobs<1 or a.permutations<1:
         p.error("jobs and permutations must be positive")
