@@ -413,10 +413,114 @@ def find_signed_clusters(t, adjacency, eligible, threshold, min_cluster_size=1):
     return clusters
 
 
+BAND_LIMITS = {'Delta': (1, 4), 'Theta': (4, 8),
+               'Alpha': (8, 14), 'Beta': (14, 40)}
+
+
+def save_publication_figure(fig, folder, stem):
+    """Save editable SVG and high-resolution raster versions."""
+    os.makedirs(folder, exist_ok=True)
+    for ext in ('tiff', 'png', 'svg'):
+        fig.savefig(op.join(folder, f'{stem}.{ext}'), dpi=800,
+                    bbox_inches='tight')
+
+
+def cluster_frequency_correlations(paths, pairs, ids, y):
+    """Recompute per-pair Spearman r from participant spectra on the test sample.
+
+    Average r across selected pairs at each original frequency, then average
+    the half-Hz bins within each integer Hz interval. This is descriptive,
+    not a frequency-wise significance test or a correlation of averaged PLI.
+    """
+    series = []
+    for pair in pairs:
+        df = pd.read_csv(op.join(paths['spectra_dir'], f'{pair}.csv'))
+        if 'subject_ID' not in df:
+            df = df.rename(columns={'Unnamed: 0': 'subject_ID'})
+        df = df.set_index('subject_ID')
+        if not df.index.is_unique:
+            raise ValueError(f'Duplicate spectral participant IDs: {pair}')
+        df = df.loc[ids]
+        frequencies = np.array([float(c) for c in df.columns])
+        keep = (frequencies >= 1) & (frequencies <= 60)
+        values = df.iloc[:, keep].to_numpy(dtype=float)
+        if not np.isfinite(values).all():
+            raise ValueError(f'Nonfinite spectral data: {pair}')
+        r = [spearmanr(values[:, j], y).statistic for j in range(values.shape[1])]
+        if not np.isfinite(r).all():
+            raise ValueError(f'Undefined spectral correlation: {pair}')
+        series.append(pd.Series(r, index=frequencies[keep], name=pair))
+    aligned = pd.concat(series, axis=1, join='outer').sort_index()
+    if aligned.empty or aligned.isna().any().any():
+        raise ValueError('Spectral frequency grids differ or are empty')
+    mean_r = aligned.mean(axis=1)
+    return mean_r.groupby(np.floor(mean_r.index).astype(int)).mean()
+
+
+def export_cluster_figures(paths, root, substr, band, ch_type, rows,
+                           sensors, pairs, t_obs, pos, ids, y):
+    """Export each locally significant or borderline cluster separately.
+
+    Selection uses within-relationship permutation p, not BH/global p.
+    Frequency shading denotes the tested band, not significant individual bins.
+    """
+    for row in rows:
+        p = row['cluster_p_value']
+        if p >= .06:
+            continue
+        significant = row['significant']
+        main = significant and ch_type == 'grad' and (substr, band) in (
+            ('Caud', 'Beta'), ('Hipp', 'Delta'))
+        category = ('main_manuscript' if main else
+                    'supplementary_significant' if significant else
+                    'supplementary_borderline')
+        folder = op.join(root, category)
+        stem = f"{substr}_{band}_{ch_type}_{row['cluster']}"
+        indices = np.array([int(i) for i in row['sensors'].split(';')])
+        mask = np.zeros(len(sensors), dtype=bool)
+        mask[indices] = True
+        color = '#d6604d' if row['cluster_mass'] > 0 else '#4393c3'
+        status = 'Cluster significant' if significant else 'Borderline (not significant)'
+        # Convert the original t map back to signed Spearman r.
+        r_obs = t_obs / np.sqrt(t_obs**2 + len(y) - 2)
+        vmax = max(np.max(np.abs(r_obs)), 1e-9)
+        with plt.rc_context({'font.family': 'Arial', 'font.size': 9,
+                             'svg.fonttype': 'none'}):
+            fig, ax = plt.subplots(figsize=(3.5, 3.5))
+            try:
+                im, _ = mne.viz.plot_topomap(
+                    r_obs, pos, mask=mask, mask_params=dict(marker='o',
+                    markerfacecolor='white', markeredgecolor='black', markersize=5),
+                    vlim=(-vmax, vmax), contours=0, image_interp='nearest',
+                    cmap='RdBu_r', show=False, axes=ax)
+                ax.set_xlim(left=0)
+                ax.set_title(f'{substr} – {band} ({ch_type})\n{status}, p = {p:.4f}', fontsize=9)
+                fig.colorbar(im, ax=ax, orientation='horizontal', shrink=.75,
+                             label='Spearman r')
+                save_publication_figure(fig, folder, stem + '_topomap')
+            finally:
+                plt.close(fig)
+            spectrum = cluster_frequency_correlations(
+                paths, [pairs[i] for i in indices], ids, y)
+            fig, ax = plt.subplots(figsize=(3.5, 2.7))
+            try:
+                ax.axvspan(*BAND_LIMITS[band], color=color, alpha=.15, zorder=0)
+                ax.plot(spectrum.index, spectrum.values, color=color,
+                        marker='o', markersize=2.5, linewidth=.8)
+                ax.axhline(0, color='0.5', linewidth=.5)
+                ax.set(xlim=(0, 60), xlabel='Frequency (Hz)', ylabel='Spearman r')
+                ax.set_title(f'{substr} – {band} ({ch_type})\n{status}, p = {p:.4f}', fontsize=9)
+                ax.grid(True, alpha=.25)
+                fig.tight_layout()
+                save_publication_figure(fig, folder, stem + '_frequency')
+            finally:
+                plt.close(fig)
+
+
 def run_cluster_test_from_raw_corr(paths, substr, band, ch_type,
                                    n_permutations=10000, report=None,
                                    run_date=None, alpha=0.05, min_cluster_size=1,
-                                   joint=None):
+                                   joint=None, publication_root=None):
     """Two-sided permutation test using maximum absolute conventional cluster mass."""
     if ch_type not in ('mag', 'grad') or n_permutations < 1 or not 0 < alpha < 1:
         raise ValueError("Invalid sensor type, permutation count or alpha")
@@ -528,6 +632,10 @@ def run_cluster_test_from_raw_corr(paths, substr, band, ch_type,
     else:
         print(f'{stem}: no significant clusters; skipping CSV exports.')
     pos = get_topomap_positions(paths, sensors)
+    if publication_root is not None:
+        export_cluster_figures(paths, publication_root, substr, band, ch_type,
+                               rows, sensors, pairs, t_obs, pos,
+                               merged['subject_ID'].tolist(), y)
     fig, axes = plt.subplots(2, 2, figsize=(11.7, 8.3))
     fig.suptitle(f'{substr} | {band} | {ch_type}   —   Cluster mass | N={n}, permutations={n_permutations}')
     vmax = max(np.max(np.abs(t_obs)), 1e-9)
@@ -560,7 +668,7 @@ def run_cluster_test_from_raw_corr(paths, substr, band, ch_type,
              f"Cluster alpha: {alpha:g} | Tested sensors: {eligible.sum()}",
              f"Significant clusters: {int(mask.any()) if not rows else sum(r['significant'] for r in rows)}",
              "Cluster     Signed mass  Corrected p",
-             "(Within relationship; see final FDR/global summary)"]
+             "(Within relationship; grad FDR/global summary is separate)"]
     lines += [f"{r['cluster']:12s} {r['cluster_mass']:9.2f}     {r['cluster_p_value']:.4f}"
               + (" *" if r['significant'] else "") for r in rows[:14]]
     if len(rows) > 14:
@@ -635,7 +743,8 @@ def summarise_grad_fdr(records, out, run_date, min_cluster_size, n_permutations,
 
 
 def cluster_permutation(n_permutations=10000, min_cluster_size=1,
-                        inspect=False, adjacency_only=False):
+                        inspect=False, adjacency_only=False, figure_root=None,
+                        include_mag_figures=True):
     """Run 28 gradiometer tests and append relationship-level BH FDR to the PDF."""
     if not isinstance(min_cluster_size, (int, np.integer)) or min_cluster_size < 1:
         raise ValueError('min_cluster_size must be a positive integer')
@@ -656,6 +765,9 @@ def cluster_permutation(n_permutations=10000, min_cluster_size=1,
         print(f'Adjacency plots saved: {diagnostic_dir}')
     if adjacency_only:
         return
+    if figure_root is None:
+        figure_root = '/Users/taraghafari/Desktop/Desktop - Tara’s MacBook Pro/BEAR_outage/CamCAN/manuscript/Figures'
+    publication_root = op.join(figure_root, f'cluster_figures-min{min_cluster_size}-{run_date}')
     records = []
     joint = {}
     cluster_tables = []
@@ -665,7 +777,8 @@ def cluster_permutation(n_permutations=10000, min_cluster_size=1,
             print(f'[{i}/{len(combinations)}] Running {substr}-{band}-{ch_type}', flush=True)
             results = run_cluster_test_from_raw_corr(paths, substr, band, ch_type,
                                            report=report, run_date=run_date,
-                                           n_permutations=n_permutations, min_cluster_size=min_cluster_size, joint=joint)
+                                           n_permutations=n_permutations, min_cluster_size=min_cluster_size, joint=joint,
+                                           publication_root=publication_root)
             cluster_tables.append(results.assign(ch_type=ch_type))
             records.append(dict(structure=substr, band=band, ch_type=ch_type,
                                 relationship_p=float(results['cluster_p_value'].min()) if not results.empty else 1.0,
@@ -712,6 +825,14 @@ def cluster_permutation(n_permutations=10000, min_cluster_size=1,
         finally:
             plt.close(fig)
         summarise_grad_fdr(records, out, run_date, min_cluster_size, n_permutations, report)
+        # Magnetometers are supplementary only: do not enter the 28-test
+        # gradiometer BH family or synchronized global maximum distribution.
+        if include_mag_figures:
+            for substr, band in product(substrs, bands):
+                print(f'Supplementary magnetometers: {substr}-{band}', flush=True)
+                run_cluster_test_from_raw_corr(paths, substr, band, 'mag',
+                    report=report, run_date=run_date, n_permutations=n_permutations,
+                    min_cluster_size=min_cluster_size, publication_root=publication_root)
     print(f'Report saved: {report_path}')
 
 
@@ -725,8 +846,11 @@ if __name__ == "__main__":
                         help='Compare three grad adjacency definitions and plot mags without permutations')
     parser.add_argument('--min-cluster-size', type=int, default=1,
                         help='Minimum connected suprathreshold sensors per cluster (default: 1)')
+    parser.add_argument('--figure-root', default=None, help='Publication figure output directory')
+    parser.add_argument('--no-mag-figures', action='store_true', help='Skip supplementary magnetometer tests and figures')
     args = parser.parse_args()
     if args.min_cluster_size < 1:
         parser.error('--min-cluster-size must be a positive integer')
     cluster_permutation(n_permutations=args.n_permutations, min_cluster_size=args.min_cluster_size,
-                        inspect=args.inspect_adjacency, adjacency_only=args.adjacency_only)
+                        inspect=args.inspect_adjacency, adjacency_only=args.adjacency_only,
+                        figure_root=args.figure_root, include_mag_figures=not args.no_mag_figures)
