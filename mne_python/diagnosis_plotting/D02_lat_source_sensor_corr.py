@@ -60,7 +60,7 @@ main_dir = '/Users/t.ghafari@bham.ac.uk/Library/CloudStorage/OneDrive-University
 if main_dir not in sys.path:
     sys.path.append(main_dir)
 
-from source.S05_computing_lateralised_source_power import (
+from mne_python.source.old_codes_useful.S05_computing_lateralised_source_power import (
     compute_hemispheric_index,
     order_grid_positions,
     calculate_grid_lateralisation,
